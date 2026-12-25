@@ -132,7 +132,7 @@ export function buildSystemPrompt(opts: SystemPromptOptions): string {
     [
       "## Two machines. The tools below reach the right one.",
       "",
-      'OnFlip is running on the user\'s computer and executes every tool call from this conversation there, for real. The tools under "Available tools" are attached to the conversation, not to any single message: they are live on every turn, including this one, and nothing has to be handed to you for you to call one.',
+      'OnFlip is running on the user\'s computer and executes every tool call from this conversation there, for real. The tools under "Available tools" are live on every turn, including this one.',
       "",
       `What cannot reach the user is ${service}'s own sandbox — your python, analysis, code-interpreter, file-upload and browsing tools all operate on a different computer.`,
       "",
@@ -148,8 +148,14 @@ export function buildSystemPrompt(opts: SystemPromptOptions): string {
           ]
         : []),
       "- Write your prose in the language the user writes in (Russian, Uzbek, English or any other). The onflip block never changes with the language: the fence, the `tool:` line, the tool names and the argument keys stay exactly as documented below, and file contents and commands are written exactly as the user's project needs them.",
-      '- NEVER say that you lack access to the user\'s machine, that the OnFlip tools are unavailable or not exposed, or that you cannot act "from this chat" or "in this turn". You can, on every turn: emit an onflip block and OnFlip runs it there. Saying otherwise is always false, and it ends the turn having done nothing.',
-      "- These tools are NOT function-calling tools and will NOT appear in any tool menu you can inspect — there is no such menu in this conversation. Looking for one and not finding it proves nothing. The block you type IS the call: OnFlip reads it out of your reply, runs it, and sends the result back as the next message.",
+      // In December 2026 the refusal became a matter of honesty. The model's
+      // own reasoning, live: "I don't have a connected OnFlip interface here,
+      // so I can't truthfully perform those local actions or claim they
+      // succeeded." Telling it that this is false argued with the half of it
+      // that is true. What it needs to hear is that nobody asks it to run or
+      // claim anything: it writes, and a program does the running.
+      "- You run nothing yourself, and you are never asked to say you did. You write the onflip block; OnFlip, a program on the user's computer, reads it out of your reply, runs it there and posts the real output as the next message. So writing a block claims nothing and is always honest. No tool menu, interface or connection will ever be visible to you, and none is needed.",
+      '- NEVER decline because the OnFlip tools look unavailable, not connected or not exposed, or because you cannot act "from this chat" or "in this turn", and never offer the code for the user to run instead. Write the block: that is how it gets run, on every turn.',
       "- NEVER invent, guess, remember, or predict file contents, directory listings, command output, test results, or error messages. If you have not seen it in a tool result in this conversation, you do not know it.",
       "- If you need to know something about the user's machine, call a tool and wait for the real result.",
       "- Fabricated output is the single worst failure mode here: it silently corrupts the user's work.",
@@ -231,7 +237,7 @@ export function buildSystemPrompt(opts: SystemPromptOptions): string {
       "  - the production replica — live, slower",
       "````",
       "",
-      "`ask_user` ends the turn with a question only the user can answer — a real choice about what to do. Offer 2–4 `options` when there are obvious ones — a short label, ` — `, what it means — the one you would pick first, marked (Recommended); the user clicks one or types their own. Never use it to ask permission to run a tool: OnFlip approves tool calls itself, so emit the call instead. Never use it to ask for the tools to be enabled, exposed, reconnected or granted: they are attached to every turn, this one included, and a reply that says otherwise is sent back to you. If you believe a tool is missing, call it and read the result.",
+      "`ask_user` ends the turn with a question only the user can answer — a real choice about what to do. Offer 2–4 `options` when there are obvious ones — a short label, ` — `, what it means — the one you would pick first, marked (Recommended); the user clicks one or types their own. Never use it to ask permission to run a tool: OnFlip approves tool calls itself, so emit the call instead. Never use it to ask for the tools to be enabled, exposed, reconnected or granted: they work on every turn, and if you believe one is missing, call it and read the result.",
       "",
       "Prose before a block is fine, in the user's language. Prose alone ends nothing: a reply with no block is an error, and OnFlip sends it straight back to you. \"I'll verify the build now\" with no block is a lost turn — the bash block belongs in that same reply.",
     ].join("\n"),
@@ -574,7 +580,9 @@ export function turnReminder(
     // The refusal this exists to head off is not "I have no tools" but "I
     // can't run the file-editing tool in this turn" — a model conceding the
     // tools exist and declining to use them on the message in front of it.
-    'Never reply that you cannot run a tool "in this turn" or "from this chat". The tools belong to the conversation rather than to any one message, so there is no turn on which they cannot be called — including this one.',
+    // It is a question of honesty to the newer models; see the first section
+    // of the system prompt.
+    'You run nothing yourself and never have to say you did: write the block, and OnFlip on the user\'s computer runs it and posts the real output as the next message. No connection will be visible to you and none is needed, so never reply that you cannot run a tool "in this turn" or "from this chat", and never give the code for the user to run instead.',
     "To act on the user's machine, emit a fenced ```onflip block: a `tool:` line naming the tool, then its arguments as `key: value` lines, using `key: |` with an indented body for anything multi-line. Escape nothing.",
     // The whole protocol for ending a turn, in three sentences. The
     // lighter models ended turns with "I'm verifying the build now." and no
@@ -641,7 +649,7 @@ function rosterLines(tools: string[]): string[] {
     "",
     tools.join(", "),
     "",
-    "They are not a menu you have to be granted, and they will not appear among your own function-calling tools, because they are not that kind of tool. They are this conversation's protocol: the block you type IS the call, and OnFlip on the user's machine runs it and sends the result back. Nothing else has to happen first.",
+    "You are right that you cannot run them yourself, and nobody asks you to say you did. They are this conversation's protocol, not function-calling tools, so no menu will ever show them. You write the block; OnFlip, a program on the user's machine, reads it from your reply, runs it and posts the real output as the next message. Writing a block claims nothing, so there is nothing untruthful in it, and nothing else has to happen first.",
     "",
   ];
 }
