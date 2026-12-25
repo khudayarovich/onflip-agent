@@ -1,32 +1,40 @@
-# OnFlip Desktop 0.10.78
+# OnFlip Desktop 0.10.79
 
-**ChatGPT's redesigned page works again, and a signed-out profile is told so at once instead of waiting.**
+**ChatGPT's replies are read whole again, and when DeepSeek wants to check that you're human, OnFlip stops and tells you.**
 
-<img src="https://raw.githubusercontent.com/khudayarovich/onflip-agent/desktop-v0.10.78/.github/assets/screenshot.png" width="820" alt="OnFlip workspace">
+<img src="https://raw.githubusercontent.com/khudayarovich/onflip-agent/desktop-v0.10.79/.github/assets/screenshot.png" width="820" alt="OnFlip workspace">
 
 ## Download
 
 | Platform | File |
 | --- | --- |
-| **Windows** 10/11 | [OnFlip-Setup-0.10.78.exe](https://github.com/khudayarovich/onflip-agent/releases/download/desktop-v0.10.78/OnFlip-Setup-0.10.78.exe) |
-| **macOS** · Apple Silicon | [OnFlip-0.10.78-mac-arm64.dmg](https://github.com/khudayarovich/onflip-agent/releases/download/desktop-v0.10.78/OnFlip-0.10.78-mac-arm64.dmg) |
-| **macOS** · Intel | [OnFlip-0.10.78-mac-x64.dmg](https://github.com/khudayarovich/onflip-agent/releases/download/desktop-v0.10.78/OnFlip-0.10.78-mac-x64.dmg) |
+| **Windows** 10/11 | [OnFlip-Setup-0.10.79.exe](https://github.com/khudayarovich/onflip-agent/releases/download/desktop-v0.10.79/OnFlip-Setup-0.10.79.exe) |
+| **macOS** · Apple Silicon | [OnFlip-0.10.79-mac-arm64.dmg](https://github.com/khudayarovich/onflip-agent/releases/download/desktop-v0.10.79/OnFlip-0.10.79-mac-arm64.dmg) |
+| **macOS** · Intel | [OnFlip-0.10.79-mac-x64.dmg](https://github.com/khudayarovich/onflip-agent/releases/download/desktop-v0.10.79/OnFlip-0.10.79-mac-x64.dmg) |
 
 Existing installs offer the update in the app. The zip and blockmap files support the updater, which checks the accompanying SHA256 digest.
 
 ## Fixed
 
-- **"Still working" forever on ChatGPT (issue #1).** ChatGPT replaced its web page in October 2026. OnFlip could still type and send on the new page, but it could not see the reply, the sent message or the stop control, so every message waited out the stall guard and retried. OnFlip now reads the new page: its message box, its send and stop controls, its message bubbles and replies, and its code blocks, which no longer use `<pre>` and had been flattening tool calls into one line.
-- **No session, no waiting.** A profile that has never signed in, or whose session has gone, was sent into ChatGPT's anonymous page and reported the problem 135 seconds later. OnFlip now checks the profile's own session before typing anything and says "sign in" within seconds, keeping the message for after the sign-in. The anonymous page's current wording is recognised too.
-- The start-up checks no longer hunt for a token on a profile the sign-in probe has already found empty, which held the first message for half a minute.
+- **ChatGPT replies cut off or mixed up.** Since October 2026 ChatGPT sends a reply in batches, and OnFlip read only the first one. A complete answer could be judged cut off and asked for again, and a reply written in two stretches could come out with its lines doubled. Both are read correctly now.
+- **ChatGPT's newer page.** It keeps hidden copies of the message box and the Stop button, splits one reply into several parts, and draws only the visible part of a long code block. OnFlip handles all of these, and a code block it cannot read in full is never saved as a file.
+- **Being signed out of ChatGPT.** ChatGPT now shows a chat for a moment and then moves to its sign-in page. OnFlip could wait a minute and a half there, or ignore a saved session that still worked. It now says so within seconds, and tries the saved session first.
+- **DeepSeek's "verify you're human" check.** DeepSeek sends it as if it were a normal answer, so OnFlip waited 90 seconds and then sent the message again. It now stops at once and says what is needed.
+- Some finished replies took twelve seconds longer than they needed to.
 
 ## Changed
 
-- The new ChatGPT page ignores the model named in the chat's address and opens every chat on the model chosen in ChatGPT's own picker. OnFlip now says so once per chat and points at that picker. On a Free account the page has no picker, and the unlimited model is what runs.
+- An error that needs you on the service's own page has an **Open the service** button. OnFlip never tries to pass a human check itself.
+- ChatGPT's current free model often answers that it cannot run tools. The instructions now explain that it only writes the step and OnFlip runs it. It may still need a reminder, which OnFlip sends by itself.
+
+## Good to know
+
+- ChatGPT chooses the model from its own menu and ignores the one OnFlip asks for. To change it, pick the model on ChatGPT's page.
+- The DeepSeek check was recorded on a real account and tested by replaying it. That account was still being asked for the check when this version was made, so normal DeepSeek answers were not tried live on it.
 
 ## Validation
 
-Engine and desktop typechecks passed. The full regression suite passed 1,637 tests with four skipped, including new checks for the October 2026 page shapes, the new code-block markup and the anonymous-page rules. Verified live with the shipped engine on a Free account and a Pro Lite account: "Hello" now ends in 11 and 30 seconds with the closing block intact, where before the fix it ran out two 240-second stall guards; a profile with no session is refused in under 11 seconds instead of 135.
+Engine and desktop typechecks passed. The full regression suite passed 1,676 tests with four skipped. Ten further checks drive OnFlip in a real Chrome against copies of ChatGPT's current pages: all ten pass, and version 0.10.78 fails nine of them. Checked live on a Free ChatGPT account with small tasks that create files and run commands.
 
 ## Installing
 
@@ -36,4 +44,4 @@ Windows builds are unsigned: if SmartScreen prompts, choose **More info → Run 
 
 Windows 10/11, or macOS 12+ on Apple Silicon or Intel. A ChatGPT, DeepSeek or Qwen account, or a Google AI Studio API key for Gemini.
 
-**Full changelog:** [desktop-v0.10.77...desktop-v0.10.78](https://github.com/khudayarovich/onflip-agent/compare/desktop-v0.10.77...desktop-v0.10.78)
+**Full changelog:** [desktop-v0.10.78...desktop-v0.10.79](https://github.com/khudayarovich/onflip-agent/compare/desktop-v0.10.78...desktop-v0.10.79)
