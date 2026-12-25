@@ -249,6 +249,172 @@ test("the stream keeps the reply's text as it arrives, in pieces", () => {
   assert.equal(read.status, "finished_successfully");
 });
 
+/**
+ * The stream as it has been since October 2026, cut down from a live
+ * recording: the text itself comes in batches of edits, and only the first
+ * batch is called a `patch`. A frame leaves out what the last one said.
+ */
+const sse = (frames) =>
+  [...frames.map((f) => `event: delta\ndata: ${JSON.stringify(f)}\n\n`), "data: [DONE]\n\n"].join("");
+const opening = (text) => ({
+  v: {
+    message: {
+      id: "m1",
+      author: { role: "assistant" },
+      recipient: "all",
+      content: { content_type: "text", parts: [text] },
+      status: "in_progress",
+      metadata: { model_slug: "gpt-6" },
+    },
+  },
+});
+const says = (v) => ({ p: "/message/content/parts/0", o: "append", v });
+const FINISH = [
+  { p: "/message/status", o: "replace", v: "finished_successfully" },
+  { p: "/message/end_turn", o: "replace", v: true },
+  { p: "/message/metadata", o: "append", v: { finish_details: { type: "stop", stop_tokens: [200002] }, is_complete: true } },
+];
+const BATCHED = [
+  opening("Here"),
+  { o: "patch", v: [says(" are the numbers.\n\n"), { p: "/message/metadata/model_dil_v2/constants", o: "append", v: { 0: "Here are" } }] },
+  { v: [says("```onflip\ntool: write\npath:"), { p: "/message/metadata/content_references", o: "append", v: [{ type: "code" }] }] },
+  { v: [says(" numbers.txt\ncontent: |\n  1\n  2\n```")] },
+  { v: FINISH },
+];
+
+test("batches of edits after the first are read, though nothing calls them that", () => {
+  const read = browser.__parseStreamForTest(sse(BATCHED));
+  assert.equal(read.text, "Here are the numbers.\n\n```onflip\ntool: write\npath: numbers.txt\ncontent: |\n  1\n  2\n```");
+  assert.equal(read.status, "finished_successfully");
+  assert.equal(read.model, "gpt-6");
+});
+
+test("a long reply is not called cut because a short one finished before it", () => {
+  // The short one ends in its first batch, the one that is named, so it was
+  // always read right, and that is what armed the check against the next.
+  const short = browser.__parseStreamForTest(sse([opening("OK"), { o: "patch", v: FINISH }]));
+  assert.equal(short.status, "finished_successfully");
+  const long = browser.__parseStreamForTest(sse(BATCHED));
+  assert.equal(browser.cutByStream("done", { status: long.status, finishType: null }, true), false);
+  // And one that really does stop half way still is.
+  const cut = browser.__parseStreamForTest(sse(BATCHED.slice(0, -1)));
+  assert.equal(browser.cutByStream("done", { status: cut.status, finishType: null }, true), true);
+});
+
+/**
+ * One reply written in two stretches, as recorded on 25 December 2026 (the
+ * words shortened, the numbers kept): two hidden fragments under 10 and 14,
+ * the reply that gathers them under 11, the thinking between them under 12.
+ */
+const fragment = (id, c) => ({
+  v: { message: { id, author: { role: "assistant" }, content: { content_type: "text", parts: ["I"] }, status: "in_progress", recipient: "all", metadata: { is_message_fragment: true, merged_message_id: "whole", is_visually_hidden_from_conversation: true, model_slug: "gpt-6-mini" } } },
+  c,
+});
+const add = (v) => ({ p: "/message/content/parts/0", o: "append", v });
+const MERGED = [
+  fragment("first", 10),
+  { v: { message: { id: "whole", author: { role: "assistant" }, content: { content_type: "text", parts: ["I"] }, status: "in_progress", end_turn: false, recipient: "all", metadata: { is_merged_message: true, model_slug: "gpt-6-mini" } } }, c: 11 },
+  { v: { message: { id: "thinking", author: { role: "assistant" }, content: { content_type: "thoughts", thoughts: [] }, status: "finished_successfully", recipient: "all", metadata: {} } }, c: 12 },
+  { ...add("’ll write the file.\n\n"), c: 10 },
+  { p: "", o: "patch", v: [{ p: "/message/update_time", o: "replace", v: 1 }, add("’ll write the file.\n\n")], c: 11 },
+  { v: [{ p: "/message/status", o: "replace", v: "finished_successfully" }, { p: "/message/end_turn", o: "replace", v: false }], c: 10 },
+  { p: "/message/update_time", o: "replace", v: 2, c: 11 },
+  { p: "", o: "add", v: { message: { id: "recap", author: { role: "assistant" }, content: { content_type: "reasoning_recap", content: "Worked for a few seconds" }, status: "finished_successfully", recipient: "all", metadata: {} } }, c: 13 },
+  { ...fragment("second", 14) },
+  { o: "patch", v: [{ p: "/message/metadata/streaming_parent_revision", o: "replace", v: 1 }], c: 12 },
+  { v: [add("```onflip\ntool: write\npath: a.txt\ncontent: |\n  one\n")], c: 11 },
+  { ...add("  two\n```"), c: 14 },
+  { p: "", o: "patch", v: [add("  two\n```")], c: 11 },
+  { v: [{ p: "/message/status", o: "replace", v: "finished_successfully" }, { p: "/message/metadata", o: "append", v: { finish_details: { type: "stop" } } }], c: 14 },
+  { p: "/message/update_time", o: "replace", v: 3, c: 11 },
+  // No number: still the message of the frame before.
+  { p: "", o: "patch", v: [{ p: "/message/status", o: "replace", v: "finished_successfully" }, { p: "/message/end_turn", o: "replace", v: true }, { p: "/message/metadata", o: "append", v: { finish_details: { type: "stop" } } }] },
+];
+
+test("a reply written in two stretches is read once, from the message that gathers them", () => {
+  const read = browser.__parseStreamForTest(sse(MERGED));
+  assert.equal(read.text, "I’ll write the file.\n\n```onflip\ntool: write\npath: a.txt\ncontent: |\n  one\n  two\n```");
+  assert.equal(read.status, "finished_successfully");
+  // Until the last frame it is still being written, although its first
+  // stretch has finished.
+  assert.equal(browser.__parseStreamForTest(sse(MERGED.slice(0, -1))).status, "in_progress");
+});
+
+test("an edit for a message that was never opened changes nothing", () => {
+  const read = browser.__parseStreamForTest(sse([{ ...opening("Hello"), c: 3 }, { ...add(" there"), c: 9 }, add(" again"), { ...add("."), c: 3 }]));
+  assert.equal(read.text, "Hello.");
+});
+
+test("a list that is not edits is left alone", () => {
+  const read = browser.__parseStreamForTest(
+    sse([opening("Hello"), { v: [{ type: "citation", v: "no" }] }, { v: ["no"] }, { v: [] }, { p: "/message/metadata/citations", o: "append", v: [says("no")] }])
+  );
+  assert.equal(read.text, "Hello");
+  assert.equal(read.status, "in_progress");
+});
+
+test("a turn the page calls complete is not finished while its stream is open", { timeout: 20_000 }, async () => {
+  const streamSeqBefore = browser.__setStreamForTest(null);
+  const started = Date.now();
+  const whole = `Let me look.\n\n${NEW}`;
+  const arrived = () => Date.now() - started >= 2_500;
+  const page = windowedPage(() => (arrived() ? whole : "Let me look."));
+  page.evaluate = async (fn) => {
+    if (fn === browser.REPLY_STATE) return "done";
+    throw new Error("no revision key");
+  };
+  // As seen live: the mark says complete for the first second or so of a
+  // turn that is only starting. The words here hold still for far longer
+  // than the two polls the mark asks for.
+  const open = () =>
+    browser.__setStreamForTest({ state: "streaming", text: "Let me look.", status: "in_progress", endedAt: null, startedAt: started });
+  open();
+  const ticking = setInterval(() => {
+    if (!arrived()) return open();
+    clearInterval(ticking);
+    browser.__setStreamForTest({ state: "done", text: whole, endedAt: Date.now() });
+  }, 250);
+  const reply = await waitOrError(page, streamSeqBefore);
+  clearInterval(ticking);
+  assert.equal(reply, whole);
+  browser.__setStreamForTest(null);
+});
+
+test("ChatGPT's interface tags are not part of the reply, except in somebody's code", () => {
+  // As recorded: the page draws these tags and shows only their words.
+  const written =
+    '<badge color="success"><icon name="check-circle" size="xs" inline/> Completed and verified</badge>\n\nCreated `info.md` in the project folder.';
+  assert.ok(browser.sameReplyText("Completed and verified\nCreated `info.md` in the project folder.", written));
+  const view = { state: "done", endedAt: 0, visible: { status: "finished_successfully", text: written } };
+  assert.equal(browser.streamReplyText(view, 10_000), "Completed and verified\n\nCreated `info.md` in the project folder.");
+  // A file is written as it was sent, and code is shown as it was typed.
+  for (const code of [
+    '````onflip\ntool: write\npath: a.md\ncontent: |\n  ```html\n  <badge color="red">New</badge>\n  ```\n  <badge>New</badge>\n````',
+    "```onflip\ntool: write\npath: App.tsx\ncontent: |\n  <icon name=\"x\"/>\n  ```\n  <badge>1</badge>\n```",
+    "Use `<badge>` or `<icon name=\"x\"/>` there.",
+    "1. Like this:\n   ```jsx\n   <badge>1</badge>\n   ```",
+  ]) {
+    assert.equal(browser.withoutWidgetTags(code), code);
+  }
+  // After a block has closed, prose is prose again; other tags are never touched.
+  assert.equal(browser.withoutWidgetTags("```\n<icon/>\n```\n<badge>Done</badge> with <b>care</b> and <badges>"), "```\n<icon/>\n```\nDone with <b>care</b> and <badges>");
+});
+
+test("a fence the page leaves open does not hold up a reply that has finished", { timeout: 30_000 }, async () => {
+  const streamSeqBefore = browser.__setStreamForTest(null);
+  // Both copies as recorded: the summary's own code block closed the page's
+  // fence early, so the page is left with three fence lines.
+  const written = "```onflip\ntool: done\nsummary: |\n  Ran it.\n\n  Output:\n  ```text\n  1\n  2\n  ```\n\n  Exit code: 0 (success).\n```";
+  const drawn = "````onflip\ntool: done\nsummary: |\n  Ran it.\n\n  Output:\n  ```text\n  1\n  2\n````\n\nExit code: 0 (success).";
+  browser.__setStreamForTest({ state: "done", text: written, endedAt: Date.now() });
+  const started = Date.now();
+  assert.equal(await waitOrError(windowedPage(() => drawn), streamSeqBefore), drawn);
+  const took = Date.now() - started;
+  assert.ok(took < 6_000, `accepted after ${took} ms`);
+  assert.ok(took >= 1_500, "a page still drawing gets a moment to finish");
+  browser.__setStreamForTest(null);
+});
+
 test("the usage limit ChatGPT states is read, with the time it lifts", () => {
   // The banner verbatim, at 14:58 local time.
   const now = new Date(2026, 8, 25, 14, 58, 10);

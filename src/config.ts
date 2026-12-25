@@ -236,6 +236,13 @@ export interface OnFlipConfig {
    * wrote: Chrome's are encrypted with a key bound to Chrome.
    */
   browserChannel?: "chrome" | "msedge" | "chromium";
+  /**
+   * What the automation browser calls itself, as it said on its last launch.
+   * Read back at the next one, so a headless launch presents the same browser
+   * and system as the sign-in window did: see `ordinaryUserAgent`. Shared by
+   * the services, because it describes the browser and not an account.
+   */
+  browserIdentity?: { channel: string; userAgent: string };
 
   /**
    * Which chat service this install drives — "chatgpt" (the default) or

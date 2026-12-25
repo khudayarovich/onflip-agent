@@ -25,6 +25,12 @@ import {
   ANY_MESSAGE_QUERY,
   HISTORY_QUERY,
   TOAST_QUERY,
+  THREAD_QUERY,
+  REPLY_PART_QUERY,
+  REPLY_BOX_QUERY,
+  EXCHANGE_QUERY,
+  TURN_MARKS,
+  isLoginPage,
   joined,
 } from "./selectors";
 import { paceNewChat, parseRetryAfter, secondsUntilClock, statedWaitSeconds } from "./backoff";
@@ -84,6 +90,8 @@ let injectedCookies: SessionCookie[] = [];
 let storedJarSpent = false;
 /** How many assistant turns existed before the current send. */
 let priorTurnCount = 0;
+/** Whether the last send found a send control to press; see `judgePageCensus`. */
+let sendControlFound = false;
 
 export interface BrowserOptions {
   /** Show the browser window. Useful for first login and for debugging. */
@@ -178,7 +186,9 @@ function currentReplyMeta(): ReplyMeta | null {
  * frames that continue the last path; the end comes as one `patch` op
  * replacing `/message/status`, `/message/end_turn` and appending
  * `finish_details` to `/message/metadata`, followed by `message_stream_complete`
- * and `[DONE]`.
+ * and `[DONE]`. Since October 2026 the text itself comes in patches, and
+ * only the first of them is called one; see `isOpList`. Several messages can
+ * be written at once, and `c` says which one a frame edits; see `pointAt`.
  */
 const CONVERSATION_STREAM = /\/backend-api\/(?:f\/)?conversation(?:\?|$)/;
 
@@ -213,8 +223,12 @@ interface StreamTurn {
   seq: number;
   state: "streaming" | "done" | "error";
   messages: Map<string, StreamMessage>;
-  /** The message the bare-`v` appends land on: the last one added. */
+  /** The message the next edit lands on: the one `cursor` names, or the last one added. */
   current: StreamMessage | null;
+  /** Which message each `c` stands for; see `pointAt`. */
+  byCursor: Map<number, StreamMessage>;
+  /** The last `c` a frame carried, which a frame without one keeps. */
+  cursor: number | null;
   /** JSON pointer of the last explicit op, which a bare `v` continues. */
   lastPath: string;
   error: string | null;
@@ -347,8 +361,44 @@ export function streamReplyText(
   const visible = view.visible;
   if (!visible || visible.status !== "finished_successfully") return null;
   if (now - view.endedAt < graceMs) return null;
-  const text = visible.text.trim();
+  const text = withoutWidgetTags(visible.text).trim();
   return text ? text : null;
+}
+
+/** ChatGPT's own interface tags, as recorded in replies in December 2026. */
+const WIDGET_TAG = /<\/?(?:badge|icon)(?:\s[^<>]*)?\/?>/g;
+
+/**
+ * The model's markdown without the tags only ChatGPT's page can draw.
+ *
+ * ChatGPT's models decorate an answer with parts of its interface, live:
+ * `<badge color="success"><icon name="check-circle" size="xs" inline/>
+ * Completed and verified</badge>`. The page shows the words; the stream has
+ * the markup, and whenever the stream's copy was used the person read tags.
+ * Only the tags recorded, and only in prose: inside a fence or backticks the
+ * same letters are somebody's code, and a file must be written as sent.
+ */
+export function withoutWidgetTags(text: string): string {
+  let fence = "";
+  return text
+    .split("\n")
+    .map((line) => {
+      const marks = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+      if (fence) {
+        // Only an unindented line closes: an indented one is in a value.
+        if (marks && !/^[ \t]/.test(line) && marks[1].startsWith(fence) && !marks[2].trim()) fence = "";
+        return line;
+      }
+      if (marks) {
+        fence = marks[1];
+        return line;
+      }
+      return line
+        .split(/(`+[^`]*`+)/)
+        .map((part) => (part.startsWith("`") ? part : part.replace(WIDGET_TAG, "")))
+        .join("");
+    })
+    .join("\n");
 }
 
 /**
@@ -366,11 +416,12 @@ export function streamReplyText(
  * write more there: live on 0.10.60, eleven replies in one session opened
  * ```onflip id="k2m8qa", the page read ```onflip, and every one was called a
  * different message and swapped for the stream's copy: the same reply, and a
- * warning in the log that meant nothing.
+ * warning in the log that meant nothing. The tags of `withoutWidgetTags` are
+ * left out for the same reason.
  */
 export function sameReplyText(page: string, stream: string): boolean {
   const squash = (t: string) =>
-    t
+    withoutWidgetTags(t)
       .replace(/^([ \t]*`{3,}[ \t]*)([^\s`]+)[^\n]*$/gm, "$1$2")
       .normalize("NFKC")
       .toLowerCase()
@@ -449,6 +500,8 @@ export function __setStreamForTest(
     state: turn.state,
     messages: new Map([[message.id, message]]),
     current: message,
+    byCursor: new Map(),
+    cursor: null,
     lastPath: "",
     error: null,
     startedAt: turn.startedAt ?? Date.now(),
@@ -553,6 +606,8 @@ async function attachStreamWatch(p: Page, ctx: BrowserContext): Promise<void> {
         state: "streaming",
         messages: new Map(),
         current: null,
+        byCursor: new Map(),
+        cursor: null,
         lastPath: "",
         error: null,
         startedAt: Date.now(),
@@ -622,6 +677,8 @@ export function __parseStreamForTest(
     state: "streaming",
     messages: new Map(),
     current: null,
+    byCursor: new Map(),
+    cursor: null,
     lastPath: "",
     error: null,
     startedAt: 0,
@@ -690,14 +747,56 @@ function applyStreamFrame(turn: StreamTurn, value: unknown): void {
     if (frame.error) turn.error = String(frame.error);
     return;
   }
+  if (typeof frame.c === "number") pointAt(turn, frame.c);
   applyStreamOp(turn, frame);
+}
+
+/**
+ * Turn to the message a frame's `c` names.
+ *
+ * Each message is opened under a number, and an edit carries the number of
+ * the message it is for, or none when that is the same as the frame before.
+ * It never mattered while one message was written at a time. Then ChatGPT
+ * began to say a sentence, think, and go on with the same reply: each
+ * stretch is a hidden message of its own (`is_message_fragment`), the reply
+ * is a third one gathering them (`is_merged_message`), and the same words
+ * are sent to both, turn about. Read as edits to whichever message came
+ * last, a reply came out with its lines written twice, or as its first
+ * letter and never finished. Live on 25 December 2026, the first kind was
+ * shown to the person as the answer, and a file's contents would have been
+ * doubled the same way.
+ *
+ * A number nothing was opened under edits nothing: a guess at the message
+ * is how the lines got mixed.
+ */
+function pointAt(turn: StreamTurn, cursor: number): void {
+  turn.cursor = cursor;
+  turn.current = turn.byCursor.get(cursor) ?? null;
+}
+
+/**
+ * Is this list a batch of edits, on a frame that does not say so?
+ *
+ * A frame leaves out whatever is the same as in the frame before it, and
+ * since October 2026 that includes the word `patch`: the first batch of a
+ * reply is `{o:"patch", v:[…]}` and every later one is `{v:[…]}`. Read only
+ * by name, everything after the first batch was dropped, the finish with it.
+ * Measured on a live reply of 592 characters: 36 of them were kept and it
+ * never finished. In the logs, 359 of 362 streams finished up to 5 October
+ * and none of the 35 after it. The completion this watcher exists to speed
+ * up went back to waiting on the page, and the cut-off check went wrong
+ * outright: a reply short enough to finish in its first batch proved that
+ * finishes are reported, and every longer reply after it then looked cut.
+ */
+function isOpList(v: unknown[]): boolean {
+  return v.length > 0 && v.every((x) => typeof asRecord(x)?.p === "string");
 }
 
 function applyStreamOp(turn: StreamTurn, op: Record<string, unknown>): void {
   const o = asString(op.o);
   const p = typeof op.p === "string" ? op.p : undefined;
   const v = op.v;
-  if (o === "patch" && Array.isArray(v)) {
+  if (Array.isArray(v) && (o === "patch" || (!o && !p && isOpList(v)))) {
     for (const inner of v) {
       const rec = asRecord(inner);
       if (rec) applyStreamOp(turn, rec);
@@ -810,6 +909,7 @@ function registerMessage(turn: StreamTurn, message: Record<string, unknown>): vo
   };
   turn.messages.set(id, m);
   turn.current = m;
+  if (turn.cursor !== null) turn.byCursor.set(turn.cursor, m);
 }
 
 /**
@@ -923,7 +1023,7 @@ export function replyMetaFor(after: number, accepted: ReplyMeta | null, continue
   // then holds only the second half of a reply the page holds whole.
   const streamText =
     continued === 0 && view?.state === "done" && view.visible?.status === "finished_successfully"
-      ? view.visible.text.trim()
+      ? withoutWidgetTags(view.visible.text).trim()
       : "";
   return {
     ...(accepted ?? {}),
@@ -944,6 +1044,8 @@ export function __setStreamFromSseForTest(sse: string): number {
     state: "streaming",
     messages: new Map(),
     current: null,
+    byCursor: new Map(),
+    cursor: null,
     lastPath: "",
     error: null,
     startedAt: Date.now(),
@@ -1253,8 +1355,61 @@ function toPlaywrightCookies(cookies: SessionCookie[]) {
   return out;
 }
 
-const UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/**
+ * What a browser calls itself, as a person's own copy of it would.
+ *
+ * A headless browser announces "HeadlessChrome", which is why the name has to
+ * be set at all. It was set to one fixed string — Chrome 131 on Windows — and
+ * that stopped being true in two ways: the browser's own client hints said
+ * 159 beside it, and on a Mac the page was told Windows. It also did not
+ * match the sign-in window, which is the same browser started by hand on the
+ * same profile, so one session was seen from two different machines. The
+ * browser's own string is used instead, less the word "Headless".
+ */
+export function ordinaryUserAgent(reported: string): string | null {
+  const plain = reported.replace(/HeadlessChrome\//g, "Chrome/").trim();
+  return /^Mozilla\/5\.0 \(.+\) .*Chrome\/\d+/.test(plain) ? plain : null;
+}
+
+/** For the first launch on a machine, before the browser has been asked. */
+export function defaultUserAgent(platform: NodeJS.Platform = process.platform): string {
+  const system =
+    platform === "darwin"
+      ? "Macintosh; Intel Mac OS X 10_15_7"
+      : platform === "win32"
+        ? "Windows NT 10.0; Win64; x64"
+        : "X11; Linux x86_64";
+  return `Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36`;
+}
+
+/** The name to launch `channel` under: what that browser said last time, or the default. */
+function userAgentFor(channel: string | undefined): string {
+  const known = loadConfig().browserIdentity;
+  return known && known.channel === (channel ?? "chromium") ? known.userAgent : defaultUserAgent();
+}
+
+/**
+ * Ask the browser what it calls itself, for the next launch.
+ *
+ * The next one, because the name is fixed when a browser starts. A browser
+ * that has just updated is therefore one version out for one launch.
+ */
+async function rememberIdentity(p: Page, ctx: BrowserContext, channel: string | undefined): Promise<void> {
+  try {
+    const cdp = await ctx.newCDPSession(p);
+    const { userAgent } = (await cdp.send("Browser.getVersion")) as { userAgent: string };
+    await cdp.detach().catch(() => undefined);
+    const plain = ordinaryUserAgent(userAgent);
+    if (!plain) return;
+    const identity = { channel: channel ?? "chromium", userAgent: plain };
+    const known = loadConfig().browserIdentity;
+    if (known?.channel === identity.channel && known.userAgent === identity.userAgent) return;
+    saveConfig({ browserIdentity: identity });
+    logger.info("browser", "recorded what the browser calls itself", identity);
+  } catch {
+    /* a browser that will not say leaves the default in place */
+  }
+}
 
 /**
  * Prefer the real installed Chrome over Playwright's bundled Chromium.
@@ -1364,9 +1519,9 @@ async function launchPage(cookies: SessionCookie[]): Promise<Page> {
     "--no-default-browser-check",
   ];
 
+  let launchedChannel: string | undefined;
   const shared = {
     args: launchArgs,
-    userAgent: UA,
     viewport: { width: 1280, height: 900 },
     locale: "en-US",
     timezoneId: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -1375,10 +1530,12 @@ async function launchPage(cookies: SessionCookie[]): Promise<Page> {
   if (browserOptions.persistProfile) {
     // A persistent profile keeps Cloudflare clearance and the login between
     // runs, which materially reduces how often a session goes stale.
-    context = await launchWithFallback((channel) =>
-      chromium.launchPersistentContext(profileDir(), {
+    context = await launchWithFallback((channel) => {
+      launchedChannel = channel;
+      return chromium.launchPersistentContext(profileDir(), {
         headless,
         channel,
+        userAgent: userAgentFor(channel),
         ...shared,
         // Playwright launches Chromium with a mock keychain on macOS, which
         // encrypts the profile's cookies with a key of its own. The sign-in
@@ -1386,15 +1543,16 @@ async function launchPage(cookies: SessionCookie[]): Promise<Page> {
         // — so a session signed in there was unreadable here, and one
         // written here unreadable there. Both sides use the real one now.
         ignoreDefaultArgs: ["--use-mock-keychain"],
-      })
-    );
+      });
+    });
     browser = null;
   } else {
-    browser = await launchWithFallback((channel) =>
-      chromium.launch({ headless, channel, args: launchArgs })
-    );
+    browser = await launchWithFallback((channel) => {
+      launchedChannel = channel;
+      return chromium.launch({ headless, channel, args: launchArgs });
+    });
     context = await browser.newContext({
-      userAgent: UA,
+      userAgent: userAgentFor(launchedChannel),
       viewport: { width: 1280, height: 900 },
       locale: "en-US",
       timezoneId: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -1450,15 +1608,33 @@ async function launchPage(cookies: SessionCookie[]): Promise<Page> {
   page = context.pages()[0] ?? (await context.newPage());
   page.setDefaultTimeout(30_000);
   await attachStreamWatch(page, context);
+  await rememberIdentity(page, context, launchedChannel);
   inConversation = false;
   return page;
+}
+
+/**
+ * The first match of `selector` that is actually shown.
+ *
+ * Not the first match. The signed-in page of late 2026 keeps a hidden copy of
+ * its composer and an idle Stop button in the document the whole time, and
+ * "the first one, if it is visible" answers *no* whenever the hidden copy
+ * comes first. That one word made three different failures: no message box to
+ * type into, a composer read as empty (so a refused message looked accepted),
+ * and a reply still being written taken for a finished one.
+ *
+ * Written as part of the selector because `filter({ visible })` is newer than
+ * the oldest Playwright package.json accepts, and an older one ignores it.
+ */
+function shown(p: Page, selector: string): Locator {
+  return p.locator(`${selector} >> visible=true`).first();
 }
 
 async function firstVisible(p: Page, selectors: readonly string[], timeout: number) {
   const deadline = Date.now() + timeout;
   for (;;) {
     for (const sel of selectors) {
-      const loc = p.locator(sel).first();
+      const loc = shown(p, sel);
       try {
         if (await loc.isVisible({ timeout: 250 })) return loc;
       } catch {
@@ -1517,7 +1693,7 @@ export async function pollUntil(
  */
 async function anyVisible(p: Page, selectors: readonly string[]): Promise<boolean> {
   try {
-    return await p.locator(joined(selectors)).first().isVisible({ timeout: 150 });
+    return await shown(p, joined(selectors)).isVisible({ timeout: 150 });
   } catch {
     return false;
   }
@@ -1559,6 +1735,9 @@ export interface PageState {
 export const PAGE_CENSUS = new Function(
   "q",
   `const visible = (el) => {
+     // Asked of the browser where it can answer, because a hidden copy is
+     // hidden by an element around it, which its own style does not show.
+     if (el.checkVisibility) return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
      const style = getComputedStyle(el);
      return el.isConnected && style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
    };
@@ -1567,12 +1746,17 @@ export const PAGE_CENSUS = new Function(
      try { matches[name] = [...document.querySelectorAll(q[name])].filter(visible).length; }
      catch (e) { matches[name] = -1; }
    }
-   const composer = document.querySelector(q.composer);
+   let composer = null;
+   try {
+     const composers = [...document.querySelectorAll(q.composer)];
+     composer = composers.find(visible) || composers[0] || null;
+   } catch (e) { /* counted as -1 above */ }
    const body = document.body;
    return {
      url: location.href,
      matches,
-     composerChars: ((composer && composer.innerText) || "").trim().length,
+     // A textarea's text is its value; it has no innerText to speak of.
+     composerChars: ((composer && (composer.value || composer.innerText)) || "").trim().length,
      // textContent, not innerText: innerText forces a synchronous layout, and
      // this runs on a page that is already misbehaving.
      bodyChars: (body && body.textContent ? body.textContent.length : 0),
@@ -1628,7 +1812,7 @@ async function capturePageState(p: Page): Promise<PageState | null> {
  * whole 25,000-character prompt was typed into an anonymous chat and the
  * turn spent 135 seconds learning what the page had said on arrival. Every
  * reader of this text shares the pattern, so the next rewording is fixed in
- * one place; `pageIsAnonymous` pairs it with the profile's own cookies,
+ * one place; `anonymousVerdict` pairs it with the profile's own cookies,
  * which need no words at all.
  */
 export const ANONYMOUS_WALL = /\bLog in\b[\s\S]{0,120}\bSign up\b|\bLog in to get answers\b/i;
@@ -1648,6 +1832,8 @@ export type AnonymousPageRecovery =
   | "jar-spent"
   /** Nothing stored and nothing in the profile: there is no session to send with. */
   | "no-session"
+  /** ChatGPT sent the page to its sign-in form, whatever cookies the profile still holds. */
+  | "session-expired"
   /** Only the words looked anonymous, and the profile holds a session: leave it to the send. */
   | "proceed";
 
@@ -1670,30 +1856,76 @@ export function anonymousPageRecovery(state: {
   storedCookies: number;
   /** The jar has been put back once already and the page stayed anonymous. */
   storedJarSpent: boolean;
+  /** The page itself looks signed out. False when only the cookies raised the question. */
+  looksSignedOut?: boolean;
+  /** The page is ChatGPT's sign-in form. */
+  onLoginPage?: boolean;
 }): AnonymousPageRecovery {
-  if (state.sessionLive) return "reload";
+  if (state.sessionLive) {
+    // Only a missing cookie raised the question, and ChatGPT says the
+    // session is live: the cookie has been renamed, not lost. Reloading for
+    // that would throw the chat away before every single message.
+    return state.looksSignedOut === false && !state.onLoginPage ? "proceed" : "reload";
+  }
   if (state.storedCookies > 0) return state.storedJarSpent ? "jar-spent" : "inject";
   if (state.profileSessionCookies === 0) return "no-session";
-  return "proceed";
+  // A cookie the server no longer accepts still counts as "holds a session",
+  // and on the sign-in form there is no composer for a send to decide with.
+  return state.onLoginPage ? "session-expired" : "proceed";
 }
 
 const NO_SESSION_MESSAGE =
-  "OnFlip is not signed in to ChatGPT, so the page is in anonymous mode and a message sent there goes nowhere. " +
+  "OnFlip is not signed in to ChatGPT, so there is no account to send this message with. " +
+  "Open the account menu (bottom left) and choose \"Sign in\", then send again.";
+const SESSION_EXPIRED_MESSAGE =
+  "ChatGPT has signed this account out: it opened its sign-in page instead of a chat. " +
   "Open the account menu (bottom left) and choose \"Sign in\", then send again.";
 const JAR_SPENT_MESSAGE =
   "ChatGPT is signed out and the stored session did not restore it. That session has expired — " +
   "sign in again from the account menu, or use “Use my Firefox session” if you are signed in there.";
 
 /**
- * The page is anonymous: by its words, or because the profile driving it
- * holds no session token at all. The second test is the one that needs no
- * wording and cannot be out of date — ChatGPT's session is that cookie — and
- * a profile whose cookies cannot be read counts as holding one, as it does
- * for `shouldInjectStoredSession`.
+ * What to do about a page that may be anonymous, or null when it is not.
+ *
+ * Three signs raise the question: the sign-in form's address, the page's
+ * words, and a profile holding no session token at all. The last two need
+ * each other. The words have been reworded once already, and the cookie is
+ * only a name ChatGPT chose, so neither settles it alone: ChatGPT's own
+ * session endpoint is asked before anything is done. A profile whose cookies
+ * cannot be read counts as holding one, as it does for
+ * `shouldInjectStoredSession`.
  */
-async function pageIsAnonymous(p: Page): Promise<boolean> {
-  if (await looksAnonymous(p).catch(() => false)) return true;
-  return context ? (await profileSessionCookies(context)) === 0 : false;
+async function anonymousVerdict(
+  p: Page,
+  storedCookies: number,
+  where: string
+): Promise<AnonymousPageRecovery | null> {
+  if (!context) return null;
+  const onLoginPage = isLoginPage(p.url());
+  const looks = onLoginPage || (await looksAnonymous(p).catch(() => false));
+  const sessionCookies = await profileSessionCookies(context);
+  if (!looks && sessionCookies !== 0) return null;
+  const verdict = anonymousPageRecovery({
+    sessionLive: await sessionAnswers(p),
+    profileSessionCookies: sessionCookies,
+    storedCookies,
+    storedJarSpent,
+    looksSignedOut: looks,
+    onLoginPage,
+  });
+  logger.info("browser", "the page may be anonymous", { where, verdict, looks, onLoginPage, url: p.url() });
+  return verdict;
+}
+
+/** Wait for whichever comes first: a message box to type into, or the sign-in form. */
+async function composerOrLogin(p: Page, timeoutMs: number): Promise<"composer" | "login" | "neither"> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (isLoginPage(p.url())) return "login";
+    if (await firstVisible(p, COMPOSER_SELECTORS, 0)) return "composer";
+    if (Date.now() > deadline) return "neither";
+    await p.waitForTimeout(200);
+  }
 }
 
 /**
@@ -1703,38 +1935,42 @@ async function pageIsAnonymous(p: Page): Promise<boolean> {
  * tried, and otherwise refuses with the one message that helps — a fatal
  * `signed-out`, so nothing retries into it and the engine saves the
  * message for after the sign-in. Answers whether the page was acted on.
+ *
+ * Both remedies are checked by where the page lands: a session ChatGPT does
+ * not accept is sent to the sign-in form a moment later, and going round
+ * again would only be the same write a second time.
  */
 async function settleAnonymousPage(p: Page, model: string | undefined, where: string): Promise<boolean> {
-  if (!context) return false;
-  if (!(await pageIsAnonymous(p))) return false;
-  const verdict = anonymousPageRecovery({
-    sessionLive: await sessionAnswers(p),
-    profileSessionCookies: await profileSessionCookies(context),
-    storedCookies: injectedCookies.length,
-    storedJarSpent,
-  });
-  logger.info("browser", "the page is anonymous", { where, verdict, url: p.url() });
+  const verdict = await anonymousVerdict(p, injectedCookies.length, where);
   switch (verdict) {
+    case null:
+    case "proceed":
+      return false;
     case "reload":
       logger.warn("browser", "the page looked signed out on a live session; reloading it", { url: p.url() });
       await p.goto(newChatUrl(model), { waitUntil: "domcontentloaded", timeout: 45_000 });
-      await assertLoggedIn(p);
+      if ((await composerOrLogin(p, 10_000)) === "login") {
+        throw new ChatGPTBrowserError(SESSION_EXPIRED_MESSAGE, "signed-out");
+      }
       return true;
     case "inject":
       logger.warn("browser", "the page came up logged out; putting the session back and reloading", {
         url: p.url(),
         cookies: injectedCookies.length,
       });
-      await injectCookies(context, injectedCookies);
+      if (context) await injectCookies(context, injectedCookies);
       await p.goto(newChatUrl(model), { waitUntil: "domcontentloaded", timeout: 45_000 });
-      await assertLoggedIn(p);
+      if ((await composerOrLogin(p, 10_000)) === "login") {
+        storedJarSpent = true;
+        throw new ChatGPTBrowserError(JAR_SPENT_MESSAGE, "signed-out");
+      }
       return true;
     case "jar-spent":
       throw new ChatGPTBrowserError(JAR_SPENT_MESSAGE, "signed-out");
     case "no-session":
       throw new ChatGPTBrowserError(NO_SESSION_MESSAGE, "signed-out");
-    case "proceed":
-      return false;
+    case "session-expired":
+      throw new ChatGPTBrowserError(SESSION_EXPIRED_MESSAGE, "signed-out");
   }
 }
 
@@ -1795,17 +2031,20 @@ const SIGNED_OUT_MESSAGE =
 export const CHALLENGE_PROBE = `(() => {
   const text = ((document.body && document.body.innerText) || "").slice(0, 400);
   const worded = /just a moment|checking your browser|verify you are human|проверка браузера|подтвердите, что вы человек|минуточку/i.test(text);
-  const app = document.querySelector("nav, #prompt-textarea, form [role='textbox'], [data-message-author-role], [data-user-message-bubble]");
+  const app = document.querySelector("nav, #prompt-textarea, form [role='textbox'], [data-mobile-composer-prompt], [data-message-author-role], [data-user-message-bubble]");
   return worded && !app;
 })()`;
 
 async function assertLoggedIn(p: Page): Promise<void> {
-  const url = p.url();
-  if (/\/auth\/login|\/auth\/signin|openai\.com\/auth/.test(url)) {
-    throw new ChatGPTBrowserError(
-      "ChatGPT is asking you to log in — the stored session has expired. Sign in from the account menu in OnFlip, or sign in to ChatGPT in Firefox and OnFlip will pick that session up."
-    );
+  if (isLoginPage(p.url())) {
+    // Coded, so nothing retries into a sign-in form and the engine keeps the
+    // message for after the sign-in.
+    throw new ChatGPTBrowserError(SESSION_EXPIRED_MESSAGE, "signed-out");
   }
+  await assertNotChallenged(p);
+}
+
+async function assertNotChallenged(p: Page): Promise<void> {
   if (await p.evaluate(CHALLENGE_PROBE).catch(() => false)) {
     throw new ChatGPTBrowserError(
       "Cloudflare is challenging the browser OnFlip drives. It usually clears on its own within a few minutes; if it does not, sign out and back in from the account menu."
@@ -1916,7 +2155,9 @@ async function openNewChat(p: Page, model?: string, signal?: AbortSignal): Promi
     waitUntil: "domcontentloaded",
     timeout: 45_000,
   });
-  await assertLoggedIn(p);
+  // Only the challenge here. The sign-in form is settled below, where a
+  // stored session can still be put back: refused at this point, it never was.
+  await assertNotChallenged(p);
 
   // The first document of a launch has come up anonymous on every start
   // measured — the chip reads "ChatGPT", the page talks to /backend-anon —
@@ -1937,8 +2178,15 @@ async function openNewChat(p: Page, model?: string, signal?: AbortSignal): Promi
   // sat on "Still working" until the silence guard read the page 135 seconds
   // later — with the start-up probe having said "not signed in" all along.
   await settleAnonymousPage(p, model, "new chat");
+  // Since December 2026 a signed-out visit loads as a chat and is sent to the
+  // sign-in form a moment later. Waiting only for the message box spent
+  // thirty seconds on a page that was never going to have one, and then
+  // blamed its layout.
+  if ((await composerOrLogin(p, 30_000)) === "login") {
+    await settleAnonymousPage(p, model, "sign-in form");
+  }
 
-  const composer = await firstVisible(p, COMPOSER_SELECTORS, 30_000);
+  const composer = await firstVisible(p, COMPOSER_SELECTORS, 5_000);
   if (!composer) {
     await assertLoggedIn(p);
     throw new ChatGPTBrowserError(
@@ -1991,29 +2239,29 @@ export function modelToken(slug?: string): string | null {
 async function verifyPageModel(p: Page, model?: string): Promise<void> {
   const token = modelToken(model);
   if (!token) return;
-  let shown = "";
+  let pill = "";
   for (const sel of MODEL_SWITCHER_SELECTORS) {
     try {
-      const loc = p.locator(sel).first();
+      const loc = shown(p, sel);
       if (await loc.isVisible({ timeout: 400 })) {
-        shown = ((await loc.innerText().catch(() => "")) ?? "").trim();
-        if (shown) break;
+        pill = ((await loc.innerText().catch(() => "")) ?? "").trim();
+        if (pill) break;
       }
     } catch {
       /* try the next spelling */
     }
   }
   // A page that shows no switcher is not evidence of anything.
-  if (!shown) return;
-  if (shown.toLowerCase().includes(token)) {
-    logger.debug("browser", "page model verified", { model, shown });
+  if (!pill) return;
+  if (pill.toLowerCase().includes(token)) {
+    logger.debug("browser", "page model verified", { model, shown: pill });
     return;
   }
-  logger.warn("browser", "page opened on a different model", { requested: model, shown });
+  logger.warn("browser", "page opened on a different model", { requested: model, shown: pill });
   // Measured on 2026-10-16: the frontend of October 2026 ignores `?model=`
   // and opens every chat on the model its own picker has selected, so the
   // remedy is in ChatGPT's picker, not in OnFlip's.
-  lastComposerWarning = `ChatGPT opened this chat on "${shown}" instead of the selected model — the page no longer takes the model from the request, so replies come from the model chosen in ChatGPT's own picker. Pick the one you want there (it is remembered for the account) and send again.`;
+  lastComposerWarning = `ChatGPT opened this chat on "${pill}" instead of the selected model — the page no longer takes the model from the request, so replies come from the model chosen in ChatGPT's own picker. Pick the one you want there (it is remembered for the account) and send again.`;
 }
 
 /** The conversation id in a `/c/<id>` URL, when the page is on one. */
@@ -2488,13 +2736,18 @@ interface ComposerCheck {
 
 function inspectComposer(typed: string, intended: string): ComposerCheck {
   const squash = (s: string) => s.replace(/\s+/g, "");
-  const chars = squash(typed).length / Math.max(1, squash(intended).length);
+  const want = squash(intended).length;
+  const chars = squash(typed).length / Math.max(1, want);
+  // Far *more* than was sent is not intact either: it is this message behind
+  // a draft the page restored, or behind an earlier attempt that was not
+  // cleared. Not judged on a short message, where a placeholder is enough.
+  const doubled = want > 200 && chars > 1.5;
 
   const wantLines = intended.split("\n").filter((l) => l.trim()).length;
   const gotLines = typed.split("\n").filter((l) => l.trim()).length;
 
   return {
-    intact: chars >= 0.95,
+    intact: chars >= 0.95 && !doubled,
     // Some composers merge trailing blank lines; a small shortfall is fine, a
     // collapse to a single line is not.
     linesKept: wantLines <= 1 || gotLines >= Math.max(2, Math.floor(wantLines * 0.8)),
@@ -2602,7 +2855,9 @@ async function typeMessage(p: Page, text: string, signal?: AbortSignal): Promise
       read = false;
     }
     if (!read || existing.trim()) {
-      await p.keyboard.press("Control+A").catch(() => {});
+      // Not "Control+A": on a Mac that moves the caret to the start of the
+      // line and selects nothing, so what was in the box stayed in the box.
+      await p.keyboard.press("ControlOrMeta+A").catch(() => {});
       await p.keyboard.press("Delete").catch(() => {});
     }
     return true;
@@ -2686,8 +2941,13 @@ async function typeMessage(p: Page, text: string, signal?: AbortSignal): Promise
    * with whatever was typed next. So paste is only offered under a margin
    * of that, and a large payload goes straight to insertText.
    */
-  const strategies: { name: string; run: () => Promise<unknown> }[] = [paste, insertText, fill];
-
+  // The light page's box is a plain textarea, where a synthetic paste does
+  // nothing at all and `fill` sets any length at once.
+  const plainBox = await composer
+    .evaluate((el) => (el as { tagName?: string }).tagName === "TEXTAREA")
+    .catch(() => false);
+  const strategies: { name: string; run: () => Promise<unknown> }[] =
+    plainBox === true ? [fill, insertText] : [paste, insertText, fill];
 
   // Keep the best attempt rather than failing on the first imperfect one.
   let best: { check: ComposerCheck; text: string } | null = null;
@@ -2883,7 +3143,7 @@ async function composerFocused(p: Page): Promise<boolean> {
 async function readComposer(p: Page): Promise<string> {
   for (const sel of COMPOSER_SELECTORS) {
     try {
-      const loc = p.locator(sel).first();
+      const loc = shown(p, sel);
       if (!(await loc.isVisible({ timeout: 150 }))) continue;
       const tag = await loc.evaluate((el) => el.tagName.toLowerCase());
       return tag === "textarea"
@@ -2895,6 +3155,15 @@ async function readComposer(p: Page): Promise<string> {
   }
   return "";
 }
+
+/**
+ * Marks the page reader leaves in a text for the code in this file. Neither
+ * character can come from a message, and neither ever leaves this module.
+ */
+/** In front of text ChatGPT shows about its work, while no answer exists yet. */
+const COMMENTARY_MARK = "\u0002";
+/** Where a code block is missing lines the page has not drawn. */
+const CODE_GAP_MARK = "\u0000";
 
 /**
  * Rebuild the Markdown source of a rendered assistant message.
@@ -2916,9 +3185,7 @@ async function readComposer(p: Page): Promise<string> {
  * exists for never ran. Measured on Playwright 1.62:
  * `locator.evaluate("(el) => el.tagName")` is undefined.
  */
-export const EXTRACT_MESSAGE = new Function(
-  "el",
-  `const padding = (n) => {
+const MARKDOWN_READER = `const padding = (n) => {
     if (n.nodeType !== 3) return false;
     const t = n.textContent || "";
     // Whitespace *containing a newline* between two nodes is the renderer
@@ -2929,10 +3196,33 @@ export const EXTRACT_MESSAGE = new Function(
     // ordinary prose came back rendered as code.
     return !t.trim() && t.indexOf("\\n") >= 0;
   };
+  // A code block's text, exactly as written. Since December 2026 the
+  // signed-in page draws code with CodeMirror: no <code>, one .cm-line per
+  // line — and only the lines near the screen, with an empty .cm-gap standing
+  // in for the rest. A long file read line by line would lose its middle
+  // and still look whole, so the editor's own document is asked first, and a
+  // gap that cannot be filled is marked rather than passed over.
+  const sourceOf = (block, code) => {
+    const editor = code ? null : block.querySelector(".cm-content");
+    if (!editor) return ((code || block).textContent || "");
+    const tile = editor.cmTile && editor.cmTile.root;
+    const older = editor.cmView && editor.cmView.rootView;
+    const view = (tile && tile.view) || (older && older.view);
+    if (view && view.state && view.state.doc) return String(view.state.doc);
+    const lines = [...editor.querySelectorAll(".cm-line")].map((l) => l.textContent || "").join("\\n");
+    return editor.querySelector(".cm-gap") ? lines + ${JSON.stringify(CODE_GAP_MARK)} : lines;
+  };
+  // Words ChatGPT puts beside a message that the model did not write: "ChatGPT
+  // said:", copy controls, and whatever its own Copy button leaves out.
+  const chrome = (node) =>
+    ["data-conversation-role", "data-message-attribution", "data-message-content-controls"].some(
+      (name) => node.getAttribute(name) !== null
+    ) || node.getAttribute("data-markdown-copy") === "exclude";
   const walk = (node) => {
     if (node.nodeType === 3) return node.textContent || "";
     if (node.nodeType !== 1) return "";
     const tag = node.tagName.toLowerCase();
+    if (chrome(node)) return "";
 
     // A fenced block. ChatGPT rendered one as <pre><code> until October
     // 2026; the page since then has no <pre> at all — a div carrying
@@ -2942,8 +3232,9 @@ export const EXTRACT_MESSAGE = new Function(
     // <code> read as inline code and the padding rule above dropped every
     // newline between the spans — "tool: done" and "summary: |" ran together
     // into one line, and every closing block came back as prose (issue #1).
-    if (tag === "pre" || node.getAttribute("data-code-block") === "true") {
+    if (tag === "pre" || node.getAttribute("data-code-block") !== null) {
       const code = node.querySelector("code");
+      const editor = code ? null : node.querySelector(".cm-content");
       const cls = (code && code.className) || "";
       const m = /language-([\\w+#.-]+)/.exec(cls);
       let lang = m ? m[1] : "";
@@ -2958,12 +3249,23 @@ export const EXTRACT_MESSAGE = new Function(
         let t;
         while ((t = w.nextNode())) {
           if (code && code.contains(t)) break;
-          if (t.parentElement && t.parentElement.closest("button")) continue;
+          if (editor && editor.contains(t)) break;
+          if (t.parentElement && t.parentElement.closest("button, .cm-gutters")) continue;
           const s = (t.textContent || "").trim();
           if (/^[\\w+#.-]{1,24}$/.test(s) && !/^(copy|code|edit)$/i.test(s)) { lang = s; break; }
         }
       }
-      const body = ((code || node).textContent || "").replace(/\\n+$/, "");
+      // The light page keeps the label outside the block and names the
+      // language on the code element; CodeMirror names it on the editor.
+      if (!lang) {
+        for (const holder of [code, editor, node]) {
+          if (!holder || lang) continue;
+          lang = holder.getAttribute("data-code-language") || holder.getAttribute("data-language") || "";
+        }
+      }
+      const source = sourceOf(node, code);
+      const clipped = source.indexOf(${JSON.stringify(CODE_GAP_MARK)}) >= 0;
+      const body = source.replace(/\\n+$/, "");
       // A block with nothing in it is a container still waiting for its
       // contents (or a card's decoration), not a code block: emitting the
       // fence made an empty reply look like a finished one.
@@ -2979,6 +3281,10 @@ export const EXTRACT_MESSAGE = new Function(
         if (nested) fenceLength = Math.max(fenceLength, nested[1].length + 1);
       }
       const fence = String.fromCharCode(96).repeat(fenceLength);
+      // A block known to be missing lines is left open: the turn parser
+      // refuses to write a file from a block that never closed, and half a
+      // file saved over a whole one is the worst thing this could do.
+      if (clipped) return "\\n" + fence + lang + "\\n" + body + "\\n";
       return "\\n" + fence + lang + "\\n" + body + "\\n" + fence + "\\n";
     }
     if (tag === "br") return "\\n";
@@ -3013,8 +3319,19 @@ export const EXTRACT_MESSAGE = new Function(
       return out + "\\n";
     }
 
+    // The light page writes a block's language in an element of its own,
+    // before the block. It is a label, not a line of the reply.
+    const kids = [...node.childNodes];
+    const block = kids.findIndex((k) => k.nodeType === 1 && k.tagName.toLowerCase() === "pre");
+    const labelsBlock = (child, i) =>
+      i < block &&
+      child.nodeType === 1 &&
+      child.tagName.toLowerCase() === "div" &&
+      /^[A-Za-z][\\w+#.-]{0,23}$/.test((child.textContent || "").trim());
     let inner = "";
-    for (const child of node.childNodes) if (!padding(child)) inner += walk(child);
+    kids.forEach((child, i) => {
+      if (!padding(child) && !labelsBlock(child, i)) inner += walk(child);
+    });
 
     // Put back the delimiters the Markdown renderer consumed.
     if (tag === "code") return "\`" + inner + "\`";
@@ -3039,8 +3356,124 @@ export const EXTRACT_MESSAGE = new Function(
     if (tag === "div") return inner + "\\n";
     return inner;
   };
-  return walk(el).replace(/\\n{3,}/g, "\\n\\n").trim();`
-) as (el: unknown) => string;
+  const markdown = (el) => walk(el).replace(/\\n{3,}/g, "\\n\\n").trim();
+`;
+
+/** One rendered node as Markdown. */
+export const EXTRACT_MESSAGE = new Function("el", `${MARKDOWN_READER}
+  return markdown(el);`) as (el: unknown) => string;
+
+/** What the in-page readers below need to know about the page. */
+const REPLY_SHAPE = {
+  part: REPLY_PART_QUERY,
+  box: REPLY_BOX_QUERY,
+  exchange: EXCHANGE_QUERY,
+  thread: THREAD_QUERY,
+  marks: TURN_MARKS,
+};
+
+/**
+ * The whole reply a node belongs to, as Markdown.
+ *
+ * `el` is the newest part of a reply; the rest of the same message is found
+ * from it. Three things the page of late 2026 does make that necessary:
+ *
+ *  - one message can be drawn as several markdown roots, so reading the last
+ *    one alone lost the beginning of the reply;
+ *  - the same message can sit in several boxes that share its id;
+ *  - what ChatGPT says *about* its work ("Looking through the files…") is
+ *    drawn like a reply, in a quieter tone. It is never the answer when there
+ *    is one, and while the turn is still being written it is marked, so the
+ *    wait treats it as a status line. Once the turn is over it is all there
+ *    is, and it is read as it stands.
+ */
+export const EXTRACT_REPLY = new Function(
+  "el",
+  "q",
+  `${MARKDOWN_READER}
+  const quiet = (n) => n.getAttribute("data-markdown-text-tone") === "tertiary";
+  const partsIn = (root) => [...root.querySelectorAll(q.part)];
+  if (!el.matches || !el.matches(q.part)) return markdown(el);
+
+  const exchange = el.closest(q.exchange);
+  let last = el;
+  if (quiet(el)) {
+    const answers = exchange ? partsIn(exchange).filter((n) => !quiet(n)) : [];
+    if (answers.length) last = answers[answers.length - 1];
+    else {
+      const turn = el.closest("[" + q.marks.turnState + "]");
+      if (turn && turn.getAttribute(q.marks.turnState) === "in_progress") {
+        const words = markdown(el);
+        return words ? ${JSON.stringify(COMMENTARY_MARK)} + words : "";
+      }
+    }
+  }
+
+  const box = last.closest(q.box);
+  if (!box) return markdown(last);
+  const id = box.getAttribute(q.marks.messageId);
+  const boxes =
+    id && exchange
+      ? [...exchange.querySelectorAll("[" + q.marks.messageId + "]")].filter(
+          (b) => b.getAttribute(q.marks.messageId) === id
+        )
+      : [box];
+  let parts = [...new Set(boxes.flatMap(partsIn))];
+  const answers = parts.filter((n) => !quiet(n));
+  if (answers.length) parts = answers;
+  const drawn = parts.filter((n) => !n.checkVisibility || n.checkVisibility());
+  if (drawn.length) parts = drawn;
+  // Outermost only: a part inside a part would be read twice.
+  parts = parts.filter((n) => !parts.some((m) => m !== n && m.contains(n)));
+  return parts.map(markdown).filter(Boolean).join("\\n\\n");`
+) as (el: unknown, q: typeof REPLY_SHAPE) => string;
+
+/** A whole thread, oldest first, for picking up a conversation begun elsewhere. */
+export const READ_THREAD = new Function(
+  "q",
+  `${MARKDOWN_READER}
+  const out = [];
+  let lastBox = null;
+  for (const n of document.querySelectorAll(q.thread)) {
+    if (n.parentElement && n.parentElement.closest(q.thread)) continue;
+    if (n.getAttribute("data-markdown-text-tone") === "tertiary") continue;
+    const named = n.getAttribute("data-message-author-role");
+    const role = named || (n.getAttribute("data-user-message-bubble") !== null ? "user" : "assistant");
+    if (role !== "user" && role !== "assistant") continue;
+    const content = markdown(n).split(${JSON.stringify(CODE_GAP_MARK)}).join("");
+    if (!content) continue;
+    const box = role === "assistant" ? n.closest(q.box) : null;
+    if (box && box === lastBox) out[out.length - 1].content += "\\n\\n" + content;
+    else out.push({ role, content });
+    lastBox = box;
+  }
+  return out;`
+) as (q: typeof REPLY_SHAPE) => { role: "user" | "assistant"; content: string }[];
+
+/**
+ * What the page itself says about the newest reply: finished, still being
+ * written, or nothing.
+ *
+ * A turn on the signed-in page carries its state; a row on the light page
+ * gains a mark when it is complete. "Still being written" is only ever
+ * answered from an explicit sign, and a row without the mark counts as one
+ * only when some other row has it — or a renamed mark would hold every reply.
+ */
+export const REPLY_STATE = new Function(
+  "q",
+  `const parts = document.querySelectorAll(q.part);
+  const last = parts[parts.length - 1];
+  if (!last) return null;
+  const turn = last.closest("[" + q.marks.turnState + "]");
+  if (turn) {
+    const state = turn.getAttribute(q.marks.turnState);
+    return state === "complete" ? "done" : state === "in_progress" ? "writing" : null;
+  }
+  const row = last.closest("[data-message-role='assistant']");
+  if (!row) return null;
+  if (row.getAttribute(q.marks.rowComplete) !== null) return "done";
+  return document.querySelector("[" + q.marks.rowComplete + "]") ? "writing" : null;`
+) as (q: typeof REPLY_SHAPE) => "done" | "writing" | null;
 
 /** Said once per process: a non-string from the walk is the reader broken. */
 let warnedUnreadableMessage = false;
@@ -3059,7 +3492,7 @@ async function readMessage(node: Locator): Promise<string> {
   let text: unknown;
   let threw = false;
   try {
-    text = await node.evaluate(EXTRACT_MESSAGE);
+    text = await node.evaluate(EXTRACT_REPLY, REPLY_SHAPE);
   } catch {
     threw = true;
   }
@@ -3119,6 +3552,11 @@ export const REVISION_ATTRIBUTES = [
   "data-conversation-role",
   "data-markdown-text-style",
   "data-user-message-bubble",
+  "data-markdown-text-tone",
+  TURN_MARKS.turnState,
+  // The light page.
+  "data-message-role",
+  TURN_MARKS.rowComplete,
   "data-testid",
   "data-turn",
   "data-streaming-response-status",
@@ -3271,8 +3709,22 @@ async function submitMessage(
       // retry, and letting `firstVisible` block for a second inside it made
       // the outer ramp meaningless whenever the control was briefly absent.
       const button = await firstVisible(p, SEND_SELECTORS, 0);
-      if (button && (await button.isEnabled().catch(() => false))) break;
+      if (button && (await button.isEnabled().catch(() => false))) {
+        sendControlFound = true;
+        break;
+      }
+      // An expired session can draw the whole chat page first and only then
+      // move to the sign-in form, taking the typed message with it. No send
+      // control is coming back there. A retry, not a refusal: its first step
+      // is the one that knows whether a stored session is still untried.
+      if (isLoginPage(p.url())) {
+        throw new ChatGPTBrowserError(
+          "ChatGPT moved to its sign-in page before the message could be sent.",
+          "anonymous"
+        );
+      }
       if (Date.now() > deadline) {
+        sendControlFound = false;
         logger.info("browser", "send button never enabled; trying anyway", {
           attached: Boolean(ctx?.attached),
           generating: await anyVisible(p, STOP_SELECTORS).catch(() => false),
@@ -3427,7 +3879,7 @@ export const THROTTLE_NOTICE =
  * left.
  */
 export const PAGE_NOTICE_TEXT = `(() => {
-  const mine = "nav, aside, form, textarea, [contenteditable], [data-message-author-role]";
+  const mine = "nav, aside, form, textarea, [contenteditable], ${ANY_MESSAGE_QUERY}";
   const alerts = [...document.querySelectorAll("[role='alert'], [role='status'], [data-sonner-toast], .toast")]
     .filter((el) => !el.closest(mine))
     .map((el) => (el.innerText || "").trim())
@@ -3482,7 +3934,8 @@ export function usageLimit(text: string, now: Date = new Date()): { notice: stri
  * healthy page, as what the page was saying.
  */
 export const REFUSAL_WORDS = `(() => {
-  const theirs = "textarea, [contenteditable], [data-message-author-role], nav, aside, script, style, noscript, template";
+  const messages = "${ANY_MESSAGE_QUERY}";
+  const theirs = "textarea, [contenteditable], nav, aside, script, style, noscript, template, " + messages;
   const onScreen = (el) =>
     el.checkVisibility
       ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
@@ -3503,10 +3956,11 @@ export const REFUSAL_WORDS = `(() => {
     return out.join(" ").slice(0, cap);
   };
   const alerts = [...document.querySelectorAll("[role='alert'], [role='status'], [data-sonner-toast], .toast")]
-    .filter((el) => !el.closest("[data-message-author-role]") && onScreen(el))
+    .filter((el) => !el.closest(messages) && onScreen(el))
     .map((el) => words(el, 200))
     .filter(Boolean);
-  const editor = document.querySelector("#prompt-textarea, [contenteditable='true'], textarea");
+  const editors = [...document.querySelectorAll("#prompt-textarea, [contenteditable='true'], textarea")];
+  const editor = editors.find(onScreen) || editors[0];
   const form = editor ? editor.closest("form") : null;
   return {
     alerts: alerts.join(" | ").slice(0, 400),
@@ -3670,6 +4124,43 @@ async function attachFiles(p: Page, paths: string[]): Promise<void> {
 }
 
 /**
+ * The images in the newest reply, by address.
+ *
+ * An exchange on the current page holds the person's own upload as well as
+ * the reply, both as blob: images. The upload sits before the words it was
+ * sent with, so only what comes after the person's message is the model's.
+ */
+export const FIND_REPLY_IMAGES = `(() => {
+    const newest = (selector) => {
+      const all = document.querySelectorAll(selector);
+      return all[all.length - 1] || null;
+    };
+    const node =
+      newest("[data-message-author-role='assistant']") ||
+      newest("${EXCHANGE_QUERY}") ||
+      newest("[data-message-role='assistant'][id]");
+    if (!node) return [];
+    const theirs = "[data-user-message-bubble], [data-chatgpt-search-unit-key$=':user'], [data-message-author-role='user']";
+    const said = node.querySelectorAll("[data-user-message-bubble]");
+    const bubble = said[said.length - 1] || null;
+    const out = [];
+    const imgs = node.querySelectorAll("img");
+    for (let i = 0; i < imgs.length; i++) {
+      const el = imgs[i];
+      const src = el.currentSrc || el.src || "";
+      if (!src || el.closest(theirs)) continue;
+      // 4 is DOCUMENT_POSITION_FOLLOWING: the image comes after the message.
+      if (bubble && !(bubble.compareDocumentPosition(el) & 4)) continue;
+      // Generated images come from OpenAI's user-content host; the size test
+      // catches the rest while excluding avatars, emoji and layout spacers.
+      const generated = /oaiusercontent|blob:|dalle|sdmntpr/i.test(src);
+      const big = el.naturalWidth >= 256 && el.naturalHeight >= 256;
+      if ((generated || big) && out.indexOf(src) === -1) out.push(src);
+    }
+    return out;
+  })()`;
+
+/**
  * Pull any images the model drew in its latest turn back off the page.
  *
  * A generated image lands in the assistant turn as an `<img>` whose bytes live
@@ -3681,26 +4172,7 @@ async function attachFiles(p: Page, paths: string[]): Promise<void> {
 async function collectReplyImages(p: Page): Promise<ReplyImage[]> {
   // An immediately-invoked expression: evaluated as written, so it needs no
   // argument to run and no DOM types at compile time.
-  const FIND_IMAGES = `(() => {
-    const turns = document.querySelectorAll("[data-message-author-role='assistant']");
-    const node = turns[turns.length - 1];
-    if (!node) return [];
-    const out = [];
-    const imgs = node.querySelectorAll("img");
-    for (let i = 0; i < imgs.length; i++) {
-      const el = imgs[i];
-      const src = el.currentSrc || el.src || "";
-      if (!src) continue;
-      // Generated images come from OpenAI's user-content host; the size test
-      // catches the rest while excluding avatars, emoji and layout spacers.
-      const generated = /oaiusercontent|blob:|dalle|sdmntpr/i.test(src);
-      const big = el.naturalWidth >= 256 && el.naturalHeight >= 256;
-      if ((generated || big) && out.indexOf(src) === -1) out.push(src);
-    }
-    return out;
-  })()`;
-
-  const urls = (await p.evaluate(FIND_IMAGES).catch(() => [])) as string[];
+  const urls = (await p.evaluate(FIND_REPLY_IMAGES).catch(() => [])) as string[];
   if (!Array.isArray(urls) || urls.length === 0) return [];
 
   const images: ReplyImage[] = [];
@@ -3854,10 +4326,11 @@ export async function readSessionFacts(
   return last;
 }
 
-/** Signed out by the page's look, and by ChatGPT's own account of the session. */
+/** Signed out by the page's look or its cookies, and by ChatGPT's own account of the session. */
 async function signedOutForSure(p: Page): Promise<boolean> {
-  if (!(await pageIsAnonymous(p))) return false;
-  return !(await sessionAnswers(p));
+  const looks = isLoginPage(p.url()) || (await looksAnonymous(p).catch(() => false));
+  const noCookie = context !== null && (await profileSessionCookies(context)) === 0;
+  return (looks || noCookie) && !(await sessionAnswers(p));
 }
 
 /**
@@ -3879,19 +4352,11 @@ async function recoverAnonymousPage(
   model: string | undefined,
   midConversation: boolean
 ): Promise<void> {
-  if (!context) return;
-  if (!(await pageIsAnonymous(p))) return;
-
   // ChatGPT's own answer first (see `sessionAnswers`). A live session only
   // needs the page reloaded; nothing stored goes over it, and nobody is told
   // to sign in to an account they are signed in to.
-  const verdict = anonymousPageRecovery({
-    sessionLive: await sessionAnswers(p),
-    profileSessionCookies: await profileSessionCookies(context),
-    storedCookies: cookies.length,
-    storedJarSpent,
-  });
-  logger.info("browser", "the page is anonymous", { where: "before sending", verdict, url: p.url() });
+  const verdict = await anonymousVerdict(p, cookies.length, "before sending");
+  if (!context || verdict === null) return;
   if (verdict === "reload") {
     logger.warn("browser", "the page looked signed out on a live session; reloading it", { url: p.url() });
     await p.goto(newChatUrl(model), { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
@@ -3916,6 +4381,7 @@ async function recoverAnonymousPage(
   // prompt into an anonymous chat and wait out the silence guard for the
   // same answer this gives at once.
   if (verdict === "no-session") throw new ChatGPTBrowserError(NO_SESSION_MESSAGE, "signed-out");
+  if (verdict === "session-expired") throw new ChatGPTBrowserError(SESSION_EXPIRED_MESSAGE, "signed-out");
 
   // The jar has already been tried against an anonymous page and lost. It is
   // the same bytes it was a minute ago, so a second go is not a recovery —
@@ -3934,7 +4400,7 @@ async function recoverAnonymousPage(
     .goto(newChatUrl(model), { waitUntil: "domcontentloaded", timeout: 45_000 })
     .catch(() => {});
   await p.waitForTimeout(1_200);
-  const stillOut = await looksAnonymous(p).catch(() => false);
+  const stillOut = isLoginPage(p.url()) || (await looksAnonymous(p).catch(() => false));
   logger.info("browser", stillOut ? "still logged out after re-injecting" : "session restored", {
     url: p.url(),
   });
@@ -4331,6 +4797,7 @@ export function isEcho(candidate: string, sent: string | undefined): boolean {
 }
 
 function looksLikePlaceholder(text: string): boolean {
+  if (text.startsWith(COMMENTARY_MARK)) return true;
   const t = text.trim();
   if (t.length > 60) return false;
   // Nothing but fence markers is a code block whose contents have not
@@ -4443,6 +4910,18 @@ export async function waitForReply(
         via = "stream-text";
       }
     }
+    // The page drew only part of a long code block. The stream carries it
+    // whole; without the stream the block stays open, which the turn parser
+    // refuses to write from and asks for again.
+    if (text.includes(CODE_GAP_MARK)) {
+      const fromStream = streamReplyText(view, Date.now(), 0);
+      logger.warn("browser", "the page drew only part of a code block", {
+        pageChars: text.length,
+        streamChars: fromStream?.length ?? 0,
+      });
+      if (fromStream) via = "stream-text";
+      text = fromStream || text.split(CODE_GAP_MARK).join("");
+    }
     lastReplyMeta = {
       acceptedVia: via,
       generatingAtAccept: generatingNow,
@@ -4521,7 +5000,7 @@ export async function waitForReply(
 
     // The page has had its chance: the stream finished with the reply a few
     // seconds ago and the page still shows nothing new (`streamReplyText`).
-    if (!candidate || candidate === opts?.lastBefore) {
+    if (!candidate || candidate === opts?.lastBefore || candidate.startsWith(COMMENTARY_MARK)) {
       const fromStream = streamReplyText(streamView(streamSeqBefore), now);
       if (fromStream) {
         logger.info("browser", "reply taken from the stream; the page did not show it", {
@@ -4551,7 +5030,7 @@ export async function waitForReply(
     if (text.length !== lastLength) {
       lastLength = text.length;
       lastChangeAt = now;
-      if (text) opts?.onDelta?.(text);
+      if (text && !text.startsWith(COMMENTARY_MARK)) opts?.onDelta?.(text.split(CODE_GAP_MARK).join(""));
       continue;
     }
 
@@ -4586,7 +5065,10 @@ export async function waitForReply(
       // a connection that never closes would hold every reply to the
       // thirty-second backstop.
       const streaming = stream?.state === "streaming" && now - stream.lastFrameAt < 5_000;
-      const midBlock = openFenceAtEnd(text);
+      // A block left open because the page never drew all of it is not a
+      // block still being written; waiting will not close it.
+      const midBlock = openFenceAtEnd(text) && !text.includes(CODE_GAP_MARK);
+      const pageSays = await p.evaluate(REPLY_STATE, REPLY_SHAPE).catch(() => null);
       if (stream?.state === "error" && stream.error && !loggedStreamError) {
         loggedStreamError = true;
         logger.warn("browser", "reply stream reported an error", { error: stream.error });
@@ -4599,15 +5081,21 @@ export async function waitForReply(
        * moment the stream closed put the next message into a composer the
        * page had not yet re-enabled, and it was refused. Nothing here is a
        * precondition for the rules below.
+       *
+       * A fence left open on the page asks for a moment more, not for the
+       * backstop: the model has finished, so nothing is going to close it.
+       * Live, a summary holding a code block of its own ended the page's
+       * fence early, the count of fences came out odd, and a reply that took
+       * under two seconds was accepted twelve seconds after it had ended.
+       * A call the page lost part of is taken from the stream afterwards.
        */
       if (
         stream?.state === "done" &&
         stream.visible?.status === "finished_successfully" &&
         stream.endedAt !== null &&
         now - stream.endedAt >= 600 &&
-        quietFor >= pollMs &&
-        !generating &&
-        !midBlock
+        quietFor >= (midBlock ? 1_500 : pollMs) &&
+        !generating
       ) {
         logger.debug("browser", "reply complete (stream finished)", {
           quietFor,
@@ -4617,7 +5105,24 @@ export async function waitForReply(
         });
         return accept("stream", generating);
       }
-      if (!generating && !streaming) {
+      // The same accelerator, from the page: the turn says it is complete.
+      // It matters where the stream cannot be read, and like the stream it
+      // only ever finishes a wait sooner. The mark can arrive a moment before
+      // the last of the text, so the text has to have held still for two
+      // polls, not one. And never over a stream that is still open, however
+      // quiet: measured live, a new turn reads `complete` for its first
+      // second or so, before it changes to `in_progress`.
+      if (
+        pageSays === "done" &&
+        stream?.state !== "streaming" &&
+        quietFor >= pollMs * 2 &&
+        !generating &&
+        !midBlock
+      ) {
+        logger.debug("browser", "reply complete (the turn says so)", { quietFor, chars: text.length });
+        return accept("turn-complete", generating);
+      }
+      if (!generating && !streaming && pageSays !== "writing") {
         /**
          * Fast path: the page is idle and the text has settled.
          *
@@ -4661,14 +5166,19 @@ export async function waitForReply(
       // without ever changing the text cannot hold the loop open. The window
       // is longer than `streaming`'s, because thinking pauses between frames
       // and a pause of a few seconds is not an ending.
+      //
+      // The page's own word that the turn is still being written counts like
+      // the stop control: more patience, never a veto. The two together are
+      // as good as a live stream.
       const streamWorking = stream?.state === "streaming" && now - stream.lastFrameAt < 15_000;
-      const quietNeed = streamWorking
-        ? STREAMING_QUIET_CAP_MS
-        : generating
-          ? Math.max(QUIET_MS, 30_000)
-          : shortReply
-            ? Math.max(QUIET_MS, 12_000)
-            : QUIET_MS;
+      const quietNeed =
+        streamWorking || (generating && pageSays === "writing")
+          ? STREAMING_QUIET_CAP_MS
+          : generating || pageSays === "writing"
+            ? Math.max(QUIET_MS, 30_000)
+            : shortReply
+              ? Math.max(QUIET_MS, 12_000)
+              : QUIET_MS;
       if (quietFor >= quietNeed) {
         // At info when the stream was still going: that is the cap firing,
         // and a reply taken over a live stream is the one worth finding later.
@@ -4678,6 +5188,7 @@ export async function waitForReply(
           stillGenerating: generating,
           streaming,
           streamWorking,
+          pageSays,
         });
         return accept("text-settled", generating);
       }
@@ -4869,7 +5380,7 @@ export function refusedRequestError(refused: {
 async function stopGeneration(p: Page): Promise<void> {
   for (const sel of STOP_SELECTORS) {
     try {
-      const btn = p.locator(sel).first();
+      const btn = shown(p, sel);
       if (await btn.isVisible({ timeout: 200 })) {
         await btn.click({ timeout: 2_000 });
         return;
@@ -5096,7 +5607,7 @@ async function settleTurns(p: Page, timeout = 15_000): Promise<number> {
     await p.waitForTimeout(300);
     let seen = 0;
     try {
-      seen = await p.locator("[data-message-author-role]").count();
+      seen = await p.locator(THREAD_QUERY).count();
     } catch {
       continue;
     }
@@ -5185,23 +5696,18 @@ export async function openConversation(
         : "ChatGPT would not open that conversation: the browser session was not ready. Try again — if it keeps happening, signing out and back in from the account menu picks up a fresh session."
     );
   }
-  // The role is read off each node directly. An earlier version collected them
-  // in one `page.evaluate` of a stringified function — but a string with no
-  // argument is evaluated as an *expression*, so it returned the function
-  // rather than calling it, and every attach silently imported nothing.
-  const messages: RemoteMessage[] = [];
-  const nodes = await p.locator("[data-message-author-role]").all().catch(() => []);
-  for (const node of nodes) {
-    try {
-      const role = await node.getAttribute("data-message-author-role");
-      if (role !== "user" && role !== "assistant") continue;
-      const content = await readMessage(node);
-      if (content.trim()) messages.push({ role, content: content.trim() });
-    } catch {
-      // A turn we cannot read is skipped rather than failing the attach; the
-      // server-side context is what actually continues the conversation.
-    }
-  }
+  // One program for the whole thread, because a message can be several nodes
+  // and only the page knows which belong together. A Function object and not a
+  // string: a string is evaluated as an expression, which hands back the
+  // function without calling it, and an earlier version of this silently
+  // imported nothing that way. A thread that cannot be read is not a failed
+  // attach; the server-side context is what actually continues the chat.
+  const messages: RemoteMessage[] = await p.evaluate(READ_THREAD, REPLY_SHAPE).catch((e) => {
+    logger.warn("browser", "the thread could not be read back", {
+      error: e instanceof Error ? e.message.slice(0, 160) : String(e),
+    });
+    return [];
+  });
 
   // The previous chat's bookkeeping must not carry over: with its
   // `filedConversation` still set, this one was reported filed and never was.
@@ -5432,14 +5938,19 @@ const CHATGPT_CONTRACT: {
  * selectors `assistant` counts; a turn was just typed into the composer
  * that `composer` counts. Neither can be zero unless something really has
  * moved underneath a turn that nevertheless worked.
+ *
+ * The send control is the exception. The signed-in page shows one only once
+ * there is text to send; an empty composer has a voice button in its place.
+ * So a census taken after a turn finds neither control on a page where the
+ * send worked, and `sendWasThere` carries what that send found.
  */
-export function judgePageCensus(matches: Record<string, number>): string[] {
+export function judgePageCensus(matches: Record<string, number>, sendWasThere = false): string[] {
   const broken: string[] = [];
   for (const c of CHATGPT_CONTRACT) {
     if (c.expect === "present" && (matches[c.id] ?? 0) === 0) broken.push(c.what);
   }
   const either = CHATGPT_CONTRACT.filter((c) => c.expect === "either");
-  if (either.length && either.every((c) => (matches[c.id] ?? 0) === 0)) {
+  if (!sendWasThere && either.length && either.every((c) => (matches[c.id] ?? 0) === 0)) {
     broken.push("the send or stop control");
   }
   return broken;
@@ -5462,7 +5973,7 @@ export async function checkLivePageContract(): Promise<{
   const state = await capturePageState(page);
   if (!state) return null;
 
-  const broken = judgePageCensus(state.matches);
+  const broken = judgePageCensus(state.matches, sendControlFound);
 
   if (!broken.length) {
     return {
@@ -5492,14 +6003,18 @@ export async function checkSelectorsLive(
     await scratch.goto(`${CHAT_URL}/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
     // The composer mounts after the shell, so a census taken the instant the
     // DOM is ready reports a drift that is really a race.
-    await firstVisible(scratch, COMPOSER_SELECTORS, 20_000);
+    await composerOrLogin(scratch, 20_000);
     const state = await capturePageState(scratch);
     if (!state) return unavailable("The page could not be read.");
 
     const missing: string[] = [];
+    const signedOut = isLoginPage(scratch.url()) || looksSignedOut(state);
     if (!state.matches.composer) missing.push("the message box");
-    if (!state.matches.send && !state.matches.stop) missing.push("the send control");
-    const signedOut = looksSignedOut(state);
+    else if (!signedOut && !state.matches.send && !state.matches.stop) {
+      // An empty message box has no send control on the current page, so it
+      // is given one character — never sent, and taken out again.
+      if ((await takesOneCharacter(scratch)) === null) missing.push("the send control");
+    }
 
     logger.info("browser", "checked the selectors against the live page", {
       matches: state.matches,

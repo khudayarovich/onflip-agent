@@ -38,7 +38,8 @@ test("the composer, send and stop controls of the new page are named", () => {
 
 test("replies and user turns are found without data-message-author-role", () => {
   assert.ok(S.ASSISTANT_SELECTORS.includes("[data-markdown-text-style='assistant-message']"));
-  assert.ok(S.USER_TURN_SELECTORS.includes("[data-user-message-bubble='true']"));
+  // By its presence: the light page leaves the attribute empty.
+  assert.ok(S.USER_TURN_SELECTORS.includes("[data-user-message-bubble]"));
   // The login-wall test counts message nodes of either role; it must see
   // the new ones too, or a conversation on the new page reads as a wall.
   for (const needle of ["data-user-message-bubble", "data-markdown-text-style='assistant-message'", "data-conversation-role"]) {

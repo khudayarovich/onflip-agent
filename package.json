@@ -29,6 +29,7 @@
     "postinstall": "node scripts/postinstall.js",
     "test": "npm run build && node --test",
     "test:only": "node --test",
+    "check:page": "node scripts/check-chatgpt-page.js",
     "preflight": "node scripts/preflight.js"
   },
   "engines": {
