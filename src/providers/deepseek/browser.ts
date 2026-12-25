@@ -117,9 +117,11 @@ const SERVICE_MESSAGES: { pattern: RegExp; code: FailureCode; retryable: boolean
     retryable: true,
   },
   // A challenge is for a person to clear. Sending again makes it worse.
+  // Both "you are" and "you're": the live page's words are "Please verify
+  // you're human to continue.", and the first version knew only the other.
   {
-    pattern: /one more step before you proceed|verify you are human|checking your browser|just a moment|проверка браузера|подтвердите, что вы человек|минуточку/i,
-    code: "refused",
+    pattern: /one more step before you proceed|verify (?:that )?you(?:['’]| a)re (?:a )?human|checking your browser|just a moment|проверка браузера|подтвердите, что вы (?:не робот|человек)|минуточку/i,
+    code: "human-check",
     retryable: false,
   },
   {
@@ -194,6 +196,7 @@ async function bodyText(page: Page): Promise<string> {
  * from — Qwen's "wait 4 hours" was otherwise a five-minute default.
  */
 function serviceError(said: { text: string; code: FailureCode }): DeepSeekError {
+  if (said.code === "human-check") return humanCheckError();
   const wait = said.code === "throttled" ? statedWaitSeconds(said.text) : null;
   return new DeepSeekError(`DeepSeek says: ${said.text}${wait ? ` (retry-after ${wait})` : ""}`, said.code);
 }
@@ -307,6 +310,56 @@ let answerStartedAt = 0;
 let answersSeen = 0;
 let lastApiFailure: { at: number; error: DeepSeekError } | null = null;
 
+/** The refusal of a message sent at `sentAt` or later, if there has been one. */
+export function answerFailureSince(sentAt: number): Error | null {
+  return lastApiFailure && lastApiFailure.at >= sentAt ? lastApiFailure.error : null;
+}
+
+function humanCheckError(): DeepSeekError {
+  return new DeepSeekError(
+    "DeepSeek wants to check that you're human before it answers. Only you can do that, so OnFlip has stopped sending. " +
+      "Choose “Open the service” in OnFlip, send any short message in the window that opens, pass the check there and close the window. Then send your message here again.",
+    "human-check"
+  );
+}
+
+/**
+ * The refusal in an answer that came back 200, or null when it is no refusal.
+ *
+ * DeepSeek answers this request with an event stream, or with its ordinary
+ * JSON envelope when it will not answer at all, and the status is 200 both
+ * ways. Measured live in December 2026: `{"code":40303,"msg":
+ * "CHALLENGE_REQUIRED","data":{"provider":"hcaptcha",…}}` half a second after
+ * the send. Only statuses of 400 and up were being read, so OnFlip waited
+ * ninety seconds for a reply, called the send lost and sent it again, into a
+ * check that counts sends. The envelope carries two codes, its own and the
+ * operation's (`biz_code`), and either one being non-zero is a refusal.
+ */
+export function answerRefusal(body: string): DeepSeekError | null {
+  let envelope: { code?: unknown; msg?: unknown; data?: { biz_code?: unknown; biz_msg?: unknown } | null } | null;
+  try {
+    envelope = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (!envelope || typeof envelope !== "object") return null;
+  const failed = (code: unknown) => typeof code === "number" && code !== 0;
+  const operation = envelope.data && typeof envelope.data === "object" ? envelope.data : null;
+  const outer = failed(envelope.code);
+  if (!outer && !failed(operation?.biz_code)) return null;
+  const code = outer ? envelope.code : operation?.biz_code;
+  const said = String((outer ? envelope.msg : operation?.biz_msg) || "no reason given").slice(0, 200);
+  if (/challenge|captcha/i.test(said)) return humanCheckError();
+  if (/invalid token|missing token|authorization failed/i.test(said)) {
+    return new DeepSeekError(`DeepSeek did not accept the session (${said}). Sign in again.`, "signed-out");
+  }
+  if (/rate.?limit|too (?:many|fast|frequent)|frequently/i.test(said)) {
+    const wait = statedWaitSeconds(said);
+    return new DeepSeekError(`DeepSeek is limiting how fast messages go out (${said}).${wait ? ` retry-after: ${wait}` : ""}`, "throttled");
+  }
+  return new DeepSeekError(`DeepSeek refused the message: ${said} (code ${code}).`, "service-error");
+}
+
 export function answerHttpFailure(status: number, body: string, retryAfter?: string): DeepSeekError {
   const code: FailureCode = status === 429 ? "throttled" : status === 401 ? "signed-out" :
     status === 403 ? "refused" : status >= 500 ? "service-error" : "invalid-request";
@@ -316,7 +369,7 @@ export function answerHttpFailure(status: number, body: string, retryAfter?: str
     (status === 401 ? " Sign in again from the account menu." : ""), code);
 }
 
-function watchAnswers(ctx: BrowserContext): void {
+export function watchAnswers(ctx: Pick<BrowserContext, "on">): void {
   answersOpen = 0;
   lastApiFailure = null;
   const ended = (url: string, how: string, detail?: string) => {
@@ -343,7 +396,26 @@ function watchAnswers(ctx: BrowserContext): void {
       logger.info("deepseek", "proof-of-work challenge", { status: res.status() });
       return;
     }
-    if (!ANSWER_REQUEST.test(res.url()) || res.status() < 400) return;
+    if (!ANSWER_REQUEST.test(res.url())) return;
+    if (res.status() < 400) {
+      // The one refusal that arrives as a success: see `answerRefusal`. A
+      // stream is left alone, since reading its body would wait for its end.
+      if (/event-stream/i.test(res.headers()["content-type"] ?? "")) return;
+      const at = Date.now();
+      void res
+        .text()
+        .then((body) => {
+          const error = answerRefusal(body);
+          if (!error) return;
+          lastApiFailure = { at, error };
+          logger.warn("deepseek", "DeepSeek refused the message in a successful response", {
+            code: error.code,
+            body: body.slice(0, 80),
+          });
+        })
+        .catch(() => {});
+      return;
+    }
     logger.warn("deepseek", "the answer request was refused", { status: res.status() });
     const at = Date.now();
     // Status and headers already prove the refusal. A body that never
@@ -968,7 +1040,8 @@ export async function sendTurn(
   await confirmSent(
     page,
     async () => {
-      if (lastApiFailure && lastApiFailure.at >= sentAt) return lastApiFailure.error;
+      const refused = answerFailureSince(sentAt);
+      if (refused) return refused;
       const said = await serviceMessage(page, pageBefore, text);
       return said ? serviceError(said) : null;
     },
@@ -997,7 +1070,8 @@ export async function sendTurn(
         throw new DeepSeekError("interrupted", "interrupted");
       }
       await page.waitForTimeout(POLL_MS);
-      if (lastApiFailure && lastApiFailure.at >= sentAt) throw lastApiFailure.error;
+      const refused = answerFailureSince(sentAt);
+      if (refused) throw refused;
       const now = await readLast(page);
       const fresh = now.count > before.count || now.text !== before.text;
       if (!fresh || !now.text) {

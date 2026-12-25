@@ -52,7 +52,7 @@ test("an overloaded server reads as retryable in either language", () => {
 test("a bot challenge is something a person clears, in either language", () => {
   // Never retryable: sending again into a challenge makes it worse.
   assert.equal(qwen.matchServiceMessage("Проверка браузера").code, "refused");
-  assert.equal(deepseek.matchServiceMessage("Проверка браузера").code, "refused");
+  assert.equal(deepseek.matchServiceMessage("Проверка браузера").code, "human-check");
 });
 
 test("an ordinary page still says nothing at all", () => {

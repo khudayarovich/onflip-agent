@@ -61,7 +61,7 @@ test("a challenge is for a person, so it does not retry", () => {
   // Seen during this investigation, after a burst of automated sends:
   // "One more step before you proceed…". Sending again makes it worse.
   const said = matchServiceMessage("One more step before you proceed...");
-  assert.equal(said.code, "refused");
+  assert.equal(said.code, "human-check");
 });
 
 test("a rate limit cools down rather than retrying", () => {

@@ -78,6 +78,13 @@ export type FailureCode =
   | "service-error"
   /** A request/model/settings problem that requires a change, not a resend. */
   | "invalid-request"
+  /**
+   * The service wants a person to prove they are one. Never resent, since a
+   * resend is what these checks watch for, and no cooldown either: the check
+   * ends when somebody passes it, not when a clock runs out, and a pause
+   * would refuse the very next message after they had.
+   */
+  | "human-check"
   /** The user stopped it. */
   | "interrupted";
 
@@ -118,6 +125,7 @@ const BY_CODE: Record<FailureCode, { kind: FailureKind; seconds: number }> = {
   "signed-out": { kind: "fatal", seconds: 0 },
   "service-error": { kind: "retry", seconds: 0 },
   "invalid-request": { kind: "fatal", seconds: 0 },
+  "human-check": { kind: "fatal", seconds: 0 },
   interrupted: { kind: "fatal", seconds: 0 },
 };
 
@@ -352,6 +360,8 @@ export function isResumableFailure(message: string, code?: FailureCode): boolean
   // seventeen minutes on one measured session. Signing in is the only fix,
   // and saying so beats trying.
   if (code === "signed-out") return false;
+  // Nor a check only a person can pass.
+  if (code === "human-check") return false;
   if (!code && /\bInterrupted\b|\baborted\b/i.test(m)) return false;
   if (COOLING_DOWN.test(m)) return false;
   return classifyFailure(m, code).kind !== "cooldown";

@@ -125,6 +125,19 @@ test("an item that cannot be drawn becomes a line of text", { skip: needsBuild }
   assert.ok(!html.includes("an ordinary item"));
 });
 
+test("only an error that waits on a person offers to open the service", { skip: needsBuild }, () => {
+  const { React, renderToStaticMarkup, TranscriptItem } = ui();
+  const draw = (item, props) =>
+    renderToStaticMarkup(React.createElement(TranscriptItem, { item: { type: "error", id: "e1", text: "Stopped.", ...item }, ...props }));
+  const both = { onResume: () => {}, onOpenService: () => {} };
+  assert.match(draw({ openService: true }, both), /<button[^>]*>Open the service<\/button>/);
+  assert.doesNotMatch(draw({ openService: true }, both), /Continue/);
+  assert.doesNotMatch(draw({ resumable: true }, both), /Open the service/);
+  assert.doesNotMatch(draw({}, both), /<button/);
+  // While a turn runs there is nothing to press.
+  assert.doesNotMatch(draw({ openService: true }, {}), /<button/);
+});
+
 test("a streamed delta does not redraw every item", { skip: needsBuild }, () => {
   // The transcript renders on every delta of the running turn. Items are
   // memoised so the ones that did not change are skipped — which only holds
@@ -139,11 +152,13 @@ test("a streamed delta does not redraw every item", { skip: needsBuild }, () => 
   // question still waiting — every other item gets undefined for both.
   assert.match(
     transcript,
-    /<TranscriptItem\s+item=\{entry\.item\}\s+progress=\{toolProgress\[entry\.item\.id\]\}\s+onResume=\{onResume\}\s+answered=\{questions\.answers\.get\(entry\.item\.id\)\}\s+onAnswer=\{entry\.item\.id === questions\.open \? onAnswer : undefined\}\s+\/>/
+    /<TranscriptItem\s+item=\{entry\.item\}\s+progress=\{toolProgress\[entry\.item\.id\]\}\s+onResume=\{onResume\}\s+onOpenService=\{onOpenService\}\s+answered=\{questions\.answers\.get\(entry\.item\.id\)\}\s+onAnswer=\{entry\.item\.id === questions\.open \? onAnswer : undefined\}\s+\/>/
   );
   const app = fs.readFileSync(path.join(UI, "App.tsx"), "utf8");
   assert.match(app, /onResume=\{busy \|\| engineDown \? undefined : resumeTurn\}/);
   assert.match(app, /const resumeTurn = useCallback\(/);
+  assert.match(app, /onOpenService=\{busy \|\| engineDown \? undefined : openServicePage\}/);
+  assert.match(app, /const openServicePage = useCallback\(/);
   assert.match(app, /onAnswer=\{busy \|\| engineDown \? undefined : sendPrompt\}/);
   assert.match(app, /const sendPrompt = useCallback\(/);
 });

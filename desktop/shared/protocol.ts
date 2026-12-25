@@ -136,9 +136,11 @@ export type ChatItem =
   | { type: "notice"; id: string; text: string }
   /**
    * `resumable` marks a failure that one more turn would clear, which the
-   * chat renders as a Continue button beside the message.
+   * chat renders as a Continue button beside the message. `openService`
+   * marks one that waits on a person at the service's own page, and gets a
+   * button that opens it on OnFlip's profile.
    */
-  | { type: "error"; id: string; text: string; resumable?: boolean };
+  | { type: "error"; id: string; text: string; resumable?: boolean; openService?: boolean };
 
 // ---------------------------------------------------------------------------
 // status

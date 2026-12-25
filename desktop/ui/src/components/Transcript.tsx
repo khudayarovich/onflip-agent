@@ -96,6 +96,7 @@ export function Transcript({
   deliveries,
   onRevise,
   onResume,
+  onOpenService,
   onAnswer,
   onUnqueue,
   searchOpen,
@@ -116,6 +117,8 @@ export function Transcript({
   onRevise?: (id: string, mode: "edit" | "resend") => void;
   /** Carry on after a failed turn; undefined while one is running. */
   onResume?: () => void;
+  /** Open the service's own page on OnFlip's profile, for a check only a person can pass. */
+  onOpenService?: () => void;
   /** Answer the question the agent is waiting on; undefined while a turn runs. */
   onAnswer?: (text: string) => boolean | void;
   /** In-chat search (Ctrl+F / the strip button). */
@@ -296,6 +299,7 @@ export function Transcript({
                 item={entry.item}
                 progress={toolProgress[entry.item.id]}
                 onResume={onResume}
+                onOpenService={onOpenService}
                 answered={questions.answers.get(entry.item.id)}
                 onAnswer={entry.item.id === questions.open ? onAnswer : undefined}
               />
@@ -579,12 +583,14 @@ export const TranscriptItem = React.memo(function TranscriptItem({
   item,
   progress,
   onResume,
+  onOpenService,
   answered,
   onAnswer,
 }: {
   item: ChatItem;
   progress?: string;
   onResume?: () => void;
+  onOpenService?: () => void;
   /** For a question: the message the user answered it with, once there is one. */
   answered?: string;
   /** For the question still waiting, while nothing is running: send an answer. */
@@ -636,6 +642,11 @@ export const TranscriptItem = React.memo(function TranscriptItem({
           {item.resumable && onResume && (
             <button className="msg-error-resume" onClick={onResume}>
               {t("resumeTurn")}
+            </button>
+          )}
+          {item.openService && onOpenService && (
+            <button className="msg-error-resume" onClick={onOpenService}>
+              {t("openServicePage")}
             </button>
           )}
         </div>

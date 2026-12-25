@@ -710,6 +710,9 @@ export function App(): React.ReactElement {
   const resumeTurn = useCallback(() => {
     sendPrompt("continue");
   }, [sendPrompt]);
+  // The sign-in window is a real browser on OnFlip's own profile, which is
+  // where a check only a person can pass has to be passed.
+  const openServicePage = useCallback(() => setModal("signin"), []);
 
   const loadModels = useCallback(() => {
     if (models.length === 0) void api.listModels().then(setModels).catch(() => {});
@@ -1359,6 +1362,7 @@ export function App(): React.ReactElement {
             onRevise={busy || engineDown ? undefined : reviseMessage}
             onUnqueue={engineDown ? undefined : unqueueMessage}
             onResume={busy || engineDown ? undefined : resumeTurn}
+            onOpenService={busy || engineDown ? undefined : openServicePage}
             onAnswer={busy || engineDown ? undefined : sendPrompt}
             searchOpen={searchOpen}
             onCloseSearch={() => setSearchOpen(false)}

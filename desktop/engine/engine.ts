@@ -2075,6 +2075,7 @@ export class Engine {
         id: randomUUID(),
         text: message,
         resumable,
+        ...(code === "human-check" ? { openService: true } : {}),
       } satisfies ChatItem);
       this.peer.emit("turn", { state: "end", error: message });
       if (resumable) this.queueAutoResume(message);
