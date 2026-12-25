@@ -25,12 +25,16 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { createRequire } = require("node:module");
 const assert = require("node:assert/strict");
 
 const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "onflip-check-page-"));
 process.env.ONFLIP_CONFIG_DIR = configDir;
 const dist = path.resolve(process.env.ONFLIP_DIST || path.join(__dirname, "..", "dist"));
-const { chromium } = require("playwright");
+// The driver's own copy of Playwright, not this repository's. A packaged app
+// carries its own, and patching the wrong one launched a browser that was not
+// cut off from the network.
+const { chromium } = createRequire(path.join(dist, "chatgpt", "browser-client.js"))("playwright");
 const browser = require(path.join(dist, "chatgpt", "browser-client"));
 
 /**
